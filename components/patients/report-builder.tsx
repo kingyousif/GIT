@@ -284,8 +284,14 @@ export function ReportBuilder({
       const initial = buildInitialValues(session, report, primaryTemplate);
       reset(initial);
       lastSavedJsonRef.current = JSON.stringify(initial);
+    } else if (report) {
+      // Keep server printSelections / printedDocuments synced on ref without resetting editor
+      persistedReportRef.current = {
+        ...persistedReportRef.current,
+        ...report,
+      };
     }
-  }, [report?.id, reset, session, primaryTemplate]);
+  }, [report, reset, session, primaryTemplate]);
 
   const selectedTemplateId = watch("templateUsed");
   const diagnoses = watch("diagnosis");
@@ -382,6 +388,8 @@ export function ReportBuilder({
         biopsySentTo: parsed.data.biopsySentTo,
         selectedImages: currentReport?.selectedImages,
         printMode: currentReport?.printMode,
+        printSelections: currentReport?.printSelections,
+        printedDocuments: currentReport?.printedDocuments,
         status,
       });
 
@@ -430,16 +438,18 @@ export function ReportBuilder({
     }
   };
 
+  const persistReportRef = useRef(persistReport);
+  persistReportRef.current = persistReport;
+
   useEffect(() => {
     const timer = window.setInterval(() => {
       const values = getValues();
       if (values.status === "final" || isLocked) return;
 
       const currentJson = JSON.stringify(values);
-      // Skip if nothing changed since last save
       if (currentJson === lastSavedJsonRef.current) return;
 
-      void persistReport("draft", values, false, true);
+      void persistReportRef.current("draft", values, false, true);
     }, 30000);
 
     return () => window.clearInterval(timer);
@@ -519,7 +529,7 @@ export function ReportBuilder({
               <Label>Doctor</Label>
               <Input {...register("doctorName")} disabled={isLocked} />
               {errors.doctorName ? (
-                <p className="text-sm text-rose-600">
+                <p className="text-sm text-rose-600 dark:text-rose-400">
                   {errors.doctorName.message}
                 </p>
               ) : null}
@@ -527,7 +537,7 @@ export function ReportBuilder({
           </div>
 
           {isLocked ? (
-            <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-800 dark:text-emerald-300">
               {t.reportBuilder.reportLocked}
             </div>
           ) : null}
@@ -536,13 +546,14 @@ export function ReportBuilder({
             {fields.map((field, index) => {
               const currentTitleColor =
                 watch(`sections.${index}.titleColor`) || "#0f172a";
+              const isDefaultNavy = currentTitleColor.toLowerCase() === "#0f172a";
               return (
                 <div
                   key={field.id}
                   className="space-y-3 rounded-2xl border border-card-border bg-card/60 p-4.5 shadow-2xs transition-all hover:border-primary/40"
                   style={{
                     borderLeftWidth: "4px",
-                    borderLeftColor: currentTitleColor,
+                    borderLeftColor: isDefaultNavy ? "var(--primary)" : currentTitleColor,
                   }}
                 >
                   {/* Section Title Bar & Color Palette */}
@@ -550,14 +561,14 @@ export function ReportBuilder({
                     <div className="flex flex-1 items-center gap-2.5 min-w-[240px]">
                       <span
                         className="h-3.5 w-3.5 rounded-full shrink-0 shadow-2xs transition-colors"
-                        style={{ backgroundColor: currentTitleColor }}
+                        style={{ backgroundColor: isDefaultNavy ? "var(--primary)" : currentTitleColor }}
                       />
                       <Input
                         {...register(`sections.${index}.title` as const)}
                         disabled={isLocked}
                         placeholder="Section Title (e.g. Procedure, Findings...)"
                         className="h-9 font-bold text-sm tracking-wide transition-colors"
-                        style={{ color: currentTitleColor }}
+                        style={{ color: isDefaultNavy ? undefined : currentTitleColor }}
                       />
                       <input
                         type="hidden"
@@ -634,7 +645,7 @@ export function ReportBuilder({
                     )}
                   />
                   {errors.sections?.[index]?.content ? (
-                    <p className="text-sm text-rose-600">
+                    <p className="text-sm text-rose-600 dark:text-rose-400">
                       {errors.sections[index]?.content?.message}
                     </p>
                   ) : null}
@@ -866,7 +877,7 @@ export function ReportBuilder({
                       className="h-5.5 rounded bg-transparent text-xs font-semibold text-foreground focus:outline-none cursor-pointer"
                     >
                       {REC_FONT_SIZES.map((s) => (
-                        <option key={s.value} value={s.value}>
+                        <option key={s.value} value={s.value} className="bg-card text-foreground">
                           {s.name} ({s.value})
                         </option>
                       ))}
@@ -954,7 +965,7 @@ export function ReportBuilder({
                 <div className="flex items-center gap-2 pt-1 text-xs text-muted-foreground border-t border-card-border/40">
                   <span className="font-semibold text-foreground">Live Print Preview:</span>
                   <span
-                    className="inline-block"
+                    className="inline-block rounded-md bg-white px-2 py-0.5 text-slate-900 shadow-2xs"
                     dangerouslySetInnerHTML={{
                       __html: formatRecommendationHtml(customRecommendation.trim(), {
                         bold: recBold,
@@ -1055,7 +1066,10 @@ export function ReportBuilder({
                             </div>
                           ) : (
                             <div
-                              className="flex-1 text-sm leading-relaxed"
+                              className={cn(
+                                "flex-1 text-sm leading-relaxed text-foreground",
+                                parsed.bgColor !== "transparent" && "rec-highlighted-item",
+                              )}
                               dangerouslySetInnerHTML={{ __html: item }}
                             />
                           )}
@@ -1079,7 +1093,7 @@ export function ReportBuilder({
                               title="Change Text Size"
                             >
                               {REC_FONT_SIZES.map((s) => (
-                                <option key={s.value} value={s.value}>
+                                <option key={s.value} value={s.value} className="bg-card text-foreground">
                                   {s.name} ({s.value})
                                 </option>
                               ))}
@@ -1164,7 +1178,7 @@ export function ReportBuilder({
                                 const next = recommendations.filter((_, idx) => idx !== index);
                                 setValue("recommendations", next, { shouldDirty: true });
                               }}
-                              className="flex h-7 w-7 items-center justify-center rounded-md border border-card-border bg-background text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition shadow-2xs cursor-pointer"
+                              className="flex h-7 w-7 items-center justify-center rounded-md border border-card-border bg-background text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition shadow-2xs cursor-pointer"
                               title="Remove"
                             >
                               <Trash2 className="h-3.5 w-3.5" />

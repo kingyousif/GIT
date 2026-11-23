@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { CalendarDays, ChevronLeft, ChevronRight, FileText, Home, LogOut, Menu, PanelLeftClose, PanelLeftOpen, PlusCircle, Settings, Stethoscope, Users2, BarChart3 } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, FileText, Home, LogOut, Menu, PanelLeftOpen, PlusCircle, RefreshCw, Settings, Stethoscope, Users2, BarChart3 } from 'lucide-react';
 import { format } from 'date-fns';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AppProvider, useAppState } from '@/components/app-provider';
@@ -118,10 +118,11 @@ function SidebarContent({ onNavigate, collapsed }: { onNavigate?: () => void; co
 }
 
 function AppShellInner({ children }: { children: React.ReactNode }) {
-  const { initialized, currentUser, role, settings, login } = useAppState();
+  const { initialized, currentUser, role, settings, login, refreshData } = useAppState();
   const { t, dir } = useLocale();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [sidebarState, setSidebarState] = useState<SidebarState>('expanded');
 
   useEffect(() => {
@@ -181,14 +182,14 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           <button
             onClick={cycleSidebar}
             className={cn(
-              "absolute top-3 z-50 flex h-6 w-6 items-center justify-center rounded-full border border-white/20 bg-sidebar text-white/70 hover:text-white hover:bg-white/10 transition",
+              "absolute top-3 z-50 flex h-6 w-6 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-600 shadow-xs hover:text-slate-900 hover:bg-slate-100 dark:border-white/20 dark:bg-sidebar dark:text-white/75 dark:hover:text-white dark:hover:bg-white/10 transition",
               dir === "rtl" ? "left-1.5" : "right-1.5",
             )}
             title={sidebarState === 'expanded' ? 'Collapse sidebar' : 'Hide sidebar'}
           >
             {dir === 'rtl'
-              ? (sidebarState === 'expanded' ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />)
-              : (sidebarState === 'expanded' ? <ChevronLeft className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />)
+              ? <ChevronRight className="h-3.5 w-3.5" />
+              : <ChevronLeft className="h-3.5 w-3.5" />
             }
           </button>
         )}
@@ -221,6 +222,23 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="h-9 w-9 rounded-full"
+                  disabled={syncing}
+                  title="Sync latest data from server"
+                  onClick={async () => {
+                    setSyncing(true);
+                    try {
+                      await refreshData({ refetch: true });
+                    } finally {
+                      setSyncing(false);
+                    }
+                  }}
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+                </Button>
                 <LanguageToggle />
                 <ThemeToggle />
                 <Badge variant="secondary" className="hidden gap-1 sm:inline-flex">

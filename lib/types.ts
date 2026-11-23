@@ -56,6 +56,16 @@ export interface MediaFile {
   isSynced?: boolean;
 }
 
+export type PrintMode = 'report-5' | 'report-6' | 'images-only' | 'images-15';
+
+export interface PrintedDocumentRecord {
+  mode: PrintMode;
+  selectedImages: string[];
+  printedAt: string;
+  printedBy?: string;
+  printCount: number;
+}
+
 export interface ReportSection {
   title: string;
   content: string;
@@ -77,6 +87,8 @@ export interface Report {
   freeReportHtml?: string;
   selectedImages?: string[];
   printMode?: string;
+  printSelections?: Partial<Record<PrintMode, string[]>>;
+  printedDocuments?: PrintedDocumentRecord[];
   createdAt: string;
   updatedAt: string;
   status: 'draft' | 'final';

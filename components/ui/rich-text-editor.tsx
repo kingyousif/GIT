@@ -344,7 +344,7 @@ function WordToolbar({ editor, config, compact }: { editor: Editor; config: Edit
             title="Font Family"
           >
             {FONT_FAMILIES.map((f) => (
-              <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>
+              <option key={f.value} value={f.value} className="bg-card text-foreground" style={{ fontFamily: f.value }}>
                 {f.label}
               </option>
             ))}
@@ -364,7 +364,7 @@ function WordToolbar({ editor, config, compact }: { editor: Editor; config: Edit
             title="Font Size"
           >
             {FONT_SIZES.map((s) => (
-              <option key={s.value} value={s.value}>
+              <option key={s.value} value={s.value} className="bg-card text-foreground">
                 {s.label}
               </option>
             ))}
@@ -495,7 +495,14 @@ function WordToolbar({ editor, config, compact }: { editor: Editor; config: Edit
                 <option
                   key={c.value}
                   value={c.value}
-                  style={{ color: c.hex, backgroundColor: 'var(--card)' }}
+                  className="bg-card text-foreground"
+                  style={{
+                    color:
+                      c.value === 'inherit' || c.value === '#1e293b'
+                        ? 'var(--foreground)'
+                        : c.hex,
+                    backgroundColor: 'var(--card)',
+                  }}
                 >
                   {c.name}
                 </option>
@@ -525,7 +532,10 @@ function WordToolbar({ editor, config, compact }: { editor: Editor; config: Edit
                 <option
                   key={c.value}
                   value={c.value}
-                  style={{ backgroundColor: c.hex, color: c.value === 'none' ? 'inherit' : '#0f172a' }}
+                  style={{
+                    backgroundColor: c.value === 'none' ? 'var(--card)' : c.hex,
+                    color: c.value === 'none' ? 'var(--foreground)' : '#0f172a',
+                  }}
                 >
                   {c.name}
                 </option>

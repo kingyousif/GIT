@@ -17,9 +17,14 @@ import { formatDateTime, formatSedation, getProcedureLabel } from "@/lib/utils";
 import { formatDateOfBirth } from "@/lib/age";
 import { displayMediaLabel, getPrintableMediaLabel } from "@/lib/media-label";
 import {
+  extractServerPrintSelections,
   getModeLimit,
+  getPrintedDocumentForMode,
   hasStoredPrintPicks,
+  isPrintMode,
   loadPrintVisit,
+  PRINT_MODES,
+  PRINT_MODE_SHORT_LABELS,
   rememberPrintSelection,
   restorePrintSelection,
   toPrintPicks,
@@ -28,13 +33,17 @@ import {
 } from "@/lib/print-selection";
 import {
   BookmarkCheck,
+  CheckCircle2,
+  Clock,
   FileText,
   ImageIcon,
-  Printer
+  Printer,
+  User,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { saveReport } from "@/lib/queries";
+import { patchReportPrintData } from "@/lib/queries";
+import { useAppState } from "@/components/app-provider";
 
 function byCapturedAt(a: MediaFile, b: MediaFile) {
   const aTime = new Date(a.capturedAt).getTime();
@@ -59,14 +68,19 @@ export function PrintPreview({
   report,
   media,
   settings,
+  initialMode,
+  onReportUpdated,
 }: {
   patient: Patient;
   session: ProcedureSession;
   report?: Report | null;
   media: MediaFile[];
   settings: AppSettings;
+  initialMode?: PrintMode;
+  onReportUpdated?: (updated: Report) => void;
 }) {
   const { t } = useLocale();
+  const { currentUser } = useAppState();
   const imageMedia = useMemo(
     () =>
       media
@@ -77,47 +91,116 @@ export function PrintPreview({
   const reportContextId = report?.id ? `rep_${report.id}` : session.id;
   const sessionContextId = session.id;
 
+  const [liveReport, setLiveReport] = useState<Report | null | undefined>(report);
+  useEffect(() => {
+    setLiveReport(report);
+  }, [report]);
+
+  const serverSelections = useMemo(
+    () => extractServerPrintSelections(liveReport),
+    [liveReport],
+  );
+  const printedDocuments = useMemo(
+    () => liveReport?.printedDocuments ?? [],
+    [liveReport?.printedDocuments],
+  );
+
   const [printMode, setPrintMode] = useState<PrintMode>(() => {
-    if (
-      report?.printMode &&
-      (report.printMode === "report-5" ||
-        report.printMode === "report-6" ||
-        report.printMode === "images-only" ||
-        report.printMode === "images-15")
-    ) {
-      return report.printMode as PrintMode;
-    }
+    if (isPrintMode(initialMode)) return initialMode;
+    if (isPrintMode(report?.printMode)) return report.printMode;
     return loadPrintVisit(
       reportContextId,
       imageMedia,
       report?.selectedImages,
       report?.printMode,
+      extractServerPrintSelections(report),
     ).mode;
   });
+
+  // React to explicit mode deep-link changes (e.g., clicking a printed document badge from Report Writing tab)
+  const prevInitialModeRef = useRef<PrintMode | undefined>(initialMode);
+  useEffect(() => {
+    if (isPrintMode(initialMode) && initialMode !== prevInitialModeRef.current) {
+      prevInitialModeRef.current = initialMode;
+      setPrintMode(initialMode);
+      const limit = getModeLimit(initialMode);
+      const nextIds = restorePrintSelection(
+        reportContextId,
+        initialMode,
+        imageMedia,
+        limit,
+        liveReport?.selectedImages,
+        sessionContextId,
+        serverSelections,
+      );
+      setSelectedIds(nextIds);
+    }
+  }, [initialMode, reportContextId, imageMedia, liveReport?.selectedImages, sessionContextId, serverSelections]);
 
   const maxImages = getModeLimit(printMode);
 
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    const startMode: PrintMode = isPrintMode(initialMode)
+      ? initialMode
+      : isPrintMode(report?.printMode)
+        ? report.printMode
+        : loadPrintVisit(
+            reportContextId,
+            imageMedia,
+            report?.selectedImages,
+            report?.printMode,
+            extractServerPrintSelections(report),
+          ).mode;
     return restorePrintSelection(
       reportContextId,
-      printMode,
+      startMode,
       imageMedia,
-      maxImages,
+      getModeLimit(startMode),
       report?.selectedImages,
       sessionContextId,
+      extractServerPrintSelections(report),
     );
   });
 
+  // Local mirror of all 4 modes' selections so switching modes is instantaneous and never loses edits
+  const selectionsByModeRef = useRef<Partial<Record<PrintMode, string[]>>>({
+    ...serverSelections,
+  });
+  useEffect(() => {
+    selectionsByModeRef.current = {
+      ...selectionsByModeRef.current,
+      ...serverSelections,
+    };
+  }, [serverSelections]);
+
   const [imagesCollapsed, setImagesCollapsed] = useState(false);
+  const [savingPrintMeta, setSavingPrintMeta] = useState(false);
   const printRef = useRef<HTMLDivElement>(null);
+  const pendingSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
+
   const selectionRemembered =
-    (hasStoredPrintPicks(reportContextId, printMode) ||
-      Boolean(report?.selectedImages && report.selectedImages.length > 0)) &&
+    (hasStoredPrintPicks(reportContextId, printMode, serverSelections) ||
+      Boolean(liveReport?.selectedImages && liveReport.selectedImages.length > 0)) &&
     selectedIds.length > 0;
 
+  // When media finishes loading asynchronously (e.g. from another PC), resolve saved IDs cleanly
+  const hasHydratedForModeRef = useRef<string>("");
   useEffect(() => {
     if (imageMedia.length === 0) return;
+    const hydrateKey = `${reportContextId}:${printMode}:${JSON.stringify(serverSelections[printMode] ?? null)}`;
     setSelectedIds((current) => {
+      if (hasHydratedForModeRef.current !== hydrateKey) {
+        hasHydratedForModeRef.current = hydrateKey;
+        return restorePrintSelection(
+          reportContextId,
+          printMode,
+          imageMedia,
+          maxImages,
+          liveReport?.selectedImages,
+          sessionContextId,
+          serverSelections,
+        );
+      }
       const stillValid = resolvePrintPicks(
         toPrintPicks(current, imageMedia),
         imageMedia,
@@ -129,14 +212,7 @@ export function PrintPreview({
           stillValid.every((id, index) => id === current[index]);
         return unchanged ? current : stillValid;
       }
-      return restorePrintSelection(
-        reportContextId,
-        printMode,
-        imageMedia,
-        maxImages,
-        report?.selectedImages,
-        sessionContextId,
-      );
+      return current;
     });
   }, [
     reportContextId,
@@ -144,7 +220,8 @@ export function PrintPreview({
     printMode,
     imageMedia,
     maxImages,
-    report?.selectedImages,
+    liveReport?.selectedImages,
+    serverSelections,
   ]);
 
   const selectedImages = selectedIds
@@ -159,52 +236,87 @@ export function PrintPreview({
   const isImagesOnlyMode = is12Images || is15Images;
 
   const validSections = useMemo(
-    () => report?.sections?.filter((s) => hasSectionContent(s.content)) ?? [],
-    [report?.sections],
+    () => liveReport?.sections?.filter((s) => hasSectionContent(s.content)) ?? [],
+    [liveReport?.sections],
   );
   const validDiagnoses = useMemo(
-    () => report?.diagnosis?.filter((d) => d && d.trim().length > 0) ?? [],
-    [report?.diagnosis],
+    () => liveReport?.diagnosis?.filter((d) => d && d.trim().length > 0) ?? [],
+    [liveReport?.diagnosis],
   );
   const validRecs = useMemo(
     () =>
-      report?.recommendations?.filter((r) => r && r.trim().length > 0) ?? [],
-    [report?.recommendations],
+      liveReport?.recommendations?.filter((r) => r && r.trim().length > 0) ?? [],
+    [liveReport?.recommendations],
   );
-  const hasFollowUp = hasSectionContent(report?.followUp);
-  const hasBiopsy = Boolean(report?.biopsy);
+  const hasFollowUp = hasSectionContent(liveReport?.followUp);
+  const hasBiopsy = Boolean(liveReport?.biopsy);
+
+  // Serialized server persistence helper — saves per-mode image selection to MongoDB so all PCs see it
+  const persistSelectionToServer = useCallback(
+    (mode: PrintMode, ids: string[], recordPrint = false) => {
+      selectionsByModeRef.current = {
+        ...selectionsByModeRef.current,
+        [mode]: ids,
+      };
+      if (!liveReport?.id) return;
+
+      const reportId = liveReport.id;
+      const allSelections = { ...selectionsByModeRef.current };
+      const printedBy = currentUser?.displayName || currentUser?.username || liveReport.doctorName;
+
+      pendingSavePromiseRef.current = pendingSavePromiseRef.current
+        .then(async () => {
+          setSavingPrintMeta(true);
+          const updated = await patchReportPrintData(reportId, {
+            printMode: mode,
+            selectedImages: ids,
+            printSelections: allSelections,
+            ...(recordPrint
+              ? {
+                  recordPrint: {
+                    mode,
+                    selectedImages: ids,
+                    printedAt: new Date().toISOString(),
+                    printedBy,
+                  },
+                }
+              : {}),
+          });
+          setLiveReport(updated);
+          onReportUpdated?.(updated);
+        })
+        .catch((err) => {
+          console.error("Failed to save print configuration to server:", err);
+        })
+        .finally(() => {
+          setSavingPrintMeta(false);
+        });
+    },
+    [liveReport?.id, liveReport?.doctorName, currentUser?.displayName, currentUser?.username, onReportUpdated],
+  );
 
   const toggleImage = (id: string) => {
-    setSelectedIds((prev) => {
-      let next: string[];
-      if (prev.includes(id)) {
-        next = prev.filter((x) => x !== id);
-      } else if (prev.length >= maxImages) {
-        toast.warning(
-          `Maximum of ${maxImages} images already selected. Please uncheck an image first to choose another.`,
-        );
-        return prev;
-      } else {
-        next = [...prev, id];
-      }
-      rememberPrintSelection(
-        reportContextId,
-        printMode,
-        next,
-        imageMedia,
-        sessionContextId,
+    let next: string[];
+    if (selectedIds.includes(id)) {
+      next = selectedIds.filter((x) => x !== id);
+    } else if (selectedIds.length >= maxImages) {
+      toast.warning(
+        `Maximum of ${maxImages} images already selected. Please uncheck an image first to choose another.`,
       );
-      if (report?.id) {
-        saveReport({
-          ...report,
-          selectedImages: next,
-          printMode,
-        }).catch((err) =>
-          console.error("Auto-save selected images failed:", err),
-        );
-      }
-      return next;
-    });
+      return;
+    } else {
+      next = [...selectedIds, id];
+    }
+
+    setSelectedIds(next);
+    rememberPrintSelection(
+      reportContextId,
+      printMode,
+      next,
+      imageMedia,
+      sessionContextId,
+    );
+    persistSelectionToServer(printMode, next, false);
   };
 
   const handleSelectFirst = () => {
@@ -217,16 +329,8 @@ export function PrintPreview({
       imageMedia,
       sessionContextId,
     );
-    if (report?.id) {
-      saveReport({
-        ...report,
-        selectedImages: topImages,
-        printMode,
-      }).catch((err) =>
-        console.error("Auto-save selected images failed:", err),
-      );
-    }
-    toast.success(`Selected first ${topImages.length} image(s).`);
+    persistSelectionToServer(printMode, topImages, false);
+    toast.success(`Selected first ${topImages.length} image(s) and saved.`);
   };
 
   const handleClearAll = () => {
@@ -238,18 +342,11 @@ export function PrintPreview({
       imageMedia,
       sessionContextId,
     );
-    if (report?.id) {
-      saveReport({
-        ...report,
-        selectedImages: [],
-        printMode,
-      }).catch((err) =>
-        console.error("Auto-save selected images failed:", err),
-      );
-    }
+    persistSelectionToServer(printMode, [], false);
   };
 
   const handleModeChange = (newMode: PrintMode) => {
+    // Preserve current mode's picks locally before switching
     rememberPrintSelection(
       reportContextId,
       printMode,
@@ -257,6 +354,11 @@ export function PrintPreview({
       imageMedia,
       sessionContextId,
     );
+    selectionsByModeRef.current = {
+      ...selectionsByModeRef.current,
+      [printMode]: selectedIds,
+    };
+
     setPrintMode(newMode);
     const limit = getModeLimit(newMode);
     const nextIds = restorePrintSelection(
@@ -264,31 +366,28 @@ export function PrintPreview({
       newMode,
       imageMedia,
       limit,
-      report?.selectedImages,
+      liveReport?.selectedImages,
       sessionContextId,
+      selectionsByModeRef.current,
     );
+    hasHydratedForModeRef.current = `${reportContextId}:${newMode}:${JSON.stringify(selectionsByModeRef.current[newMode] ?? null)}`;
     setSelectedIds(nextIds);
-    if (report?.id) {
-      saveReport({
-        ...report,
-        selectedImages: nextIds,
-        printMode: newMode,
-      }).catch((err) =>
-        console.error("Auto-save mode change failed:", err),
-      );
-    }
+    persistSelectionToServer(newMode, nextIds, false);
   };
 
   const handlePrint = () => {
     if (!printRef.current) return;
 
-    if (report?.id) {
-      saveReport({
-        ...report,
-        selectedImages: selectedIds,
-        printMode,
-      }).catch((err) => console.error("Failed to save report on print:", err));
-    }
+    // Save this mode's chosen images AND record the print event in MongoDB
+    // so anyone returning to this patient sees which document(s) were printed!
+    rememberPrintSelection(
+      reportContextId,
+      printMode,
+      selectedIds,
+      imageMedia,
+      sessionContextId,
+    );
+    persistSelectionToServer(printMode, selectedIds, true);
 
     const printContent = printRef.current.innerHTML;
 
@@ -595,7 +694,7 @@ export function PrintPreview({
             finished = true;
             doPrint();
           }
-        }, 2000);
+        }, 5000);
       }
     });
   </script>
@@ -624,7 +723,7 @@ export function PrintPreview({
     }
   };
 
-  if (!report) {
+  if (!liveReport) {
     return (
       <EmptyState
         icon={<Printer className="h-8 w-8" />}
@@ -634,105 +733,173 @@ export function PrintPreview({
     );
   }
 
+  const modeCards: Array<{
+    mode: PrintMode;
+    title: string;
+    desc: string;
+    icon: "file" | "image";
+  }> = [
+    {
+      mode: "report-5",
+      title: t.printPreview.report5Images,
+      desc: t.printPreview.report5ImagesDesc,
+      icon: "file",
+    },
+    {
+      mode: "report-6",
+      title: t.printPreview.report6Images,
+      desc: t.printPreview.report6ImagesDesc,
+      icon: "file",
+    },
+    {
+      mode: "images-only",
+      title: t.printPreview.imagesOnly12,
+      desc: t.printPreview.imagesOnly12Desc,
+      icon: "image",
+    },
+    {
+      mode: "images-15",
+      title: (t.printPreview as any).imagesOnly15 || "Images Only (15 Images)",
+      desc:
+        (t.printPreview as any).imagesOnly15Desc ||
+        "15 images across 5 rows (3 per row) on single A4",
+      icon: "image",
+    },
+  ];
+
   return (
     <div className="space-y-6">
       {/* Print Options Panel */}
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Printer className="h-5 w-5 text-primary" />
-            {t.printPreview.title}
-          </CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2">
+              <Printer className="h-5 w-5 text-primary" />
+              {t.printPreview.title}
+            </CardTitle>
+            {savingPrintMeta ? (
+              <span className="text-xs font-medium text-muted-foreground">
+                Saving to system...
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Saved to server (shared with all PCs)
+              </span>
+            )}
+          </div>
         </CardHeader>
         <CardContent className="space-y-5">
-          {/* Mode Selection */}
+          {/* Mode Selection — All 4 Print Layouts with Saved & Printed Badges */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <button
-              type="button"
-              onClick={() => handleModeChange("report-5")}
-              className={`flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition ${printMode === "report-5"
-                ? "border-primary bg-primary/5 shadow-xs"
-                : "border-card-border hover:border-primary/50"
-                }`}
-            >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <FileText className="h-4.5 w-4.5" />
-              </div>
-              <div className="min-w-0">
-                <p className="font-semibold text-foreground text-sm">
-                  {t.printPreview.report5Images}
-                </p>
-                <p className="text-xs text-muted-foreground line-clamp-2">
-                  {t.printPreview.report5ImagesDesc}
-                </p>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleModeChange("report-6")}
-              className={`flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition ${printMode === "report-6"
-                ? "border-primary bg-primary/5 shadow-xs"
-                : "border-card-border hover:border-primary/50"
-                }`}
-            >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <FileText className="h-4.5 w-4.5" />
-              </div>
-              <div className="min-w-0">
-                <p className="font-semibold text-foreground text-sm">
-                  {t.printPreview.report6Images}
-                </p>
-                <p className="text-xs text-muted-foreground line-clamp-2">
-                  {t.printPreview.report6ImagesDesc}
-                </p>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleModeChange("images-only")}
-              className={`flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition ${printMode === "images-only"
-                ? "border-primary bg-primary/5 shadow-xs"
-                : "border-card-border hover:border-primary/50"
-                }`}
-            >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <ImageIcon className="h-4.5 w-4.5" />
-              </div>
-              <div className="min-w-0">
-                <p className="font-semibold text-foreground text-sm">
-                  {t.printPreview.imagesOnly12}
-                </p>
-                <p className="text-xs text-muted-foreground line-clamp-2">
-                  {t.printPreview.imagesOnly12Desc}
-                </p>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleModeChange("images-15")}
-              className={`flex items-start gap-3 rounded-xl border-2 p-3.5 text-left transition ${printMode === "images-15"
-                ? "border-primary bg-primary/5 shadow-xs"
-                : "border-card-border hover:border-primary/50"
-                }`}
-            >
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <ImageIcon className="h-4.5 w-4.5" />
-              </div>
-              <div className="min-w-0">
-                <p className="font-semibold text-foreground text-sm">
-                  {(t.printPreview as any).imagesOnly15 ||
-                    "Images Only (15 Images)"}
-                </p>
-                <p className="text-xs text-muted-foreground line-clamp-2">
-                  {(t.printPreview as any).imagesOnly15Desc ||
-                    "15 images across 5 rows (3 per row) on single A4"}
-                </p>
-              </div>
-            </button>
+            {modeCards.map((card) => {
+              const printedInfo = getPrintedDocumentForMode(liveReport, card.mode);
+              const savedCount =
+                card.mode === printMode
+                  ? selectedIds.length
+                  : (selectionsByModeRef.current[card.mode]?.length ??
+                    serverSelections[card.mode]?.length ??
+                    0);
+              const isActive = printMode === card.mode;
+              return (
+                <button
+                  key={card.mode}
+                  type="button"
+                  onClick={() => handleModeChange(card.mode)}
+                  className={`flex flex-col justify-between gap-2.5 rounded-xl border-2 p-3.5 text-left transition ${
+                    isActive
+                      ? "border-primary bg-primary/5 shadow-xs"
+                      : "border-card-border hover:border-primary/50"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                      {card.icon === "file" ? (
+                        <FileText className="h-4.5 w-4.5" />
+                      ) : (
+                        <ImageIcon className="h-4.5 w-4.5" />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-foreground text-sm">
+                        {card.title}
+                      </p>
+                      <p className="text-xs text-muted-foreground line-clamp-2">
+                        {card.desc}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-card-border/60">
+                    {printedInfo ? (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-400"
+                        title={`Last printed ${formatDateTime(printedInfo.printedAt)}${printedInfo.printedBy ? ` by ${printedInfo.printedBy}` : ""}`}
+                      >
+                        <CheckCircle2 className="h-3 w-3" />
+                        Printed{printedInfo.printCount > 1 ? ` ×${printedInfo.printCount}` : ""}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        Not printed
+                      </span>
+                    )}
+                    {savedCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                        {savedCount}/{getModeLimit(card.mode)} imgs
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
           </div>
+
+          {/* Printed Documents History Bar — shows which of the 4 documents had Print clicked */}
+          {printedDocuments.length > 0 && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Printed Documents History ({printedDocuments.length} of 4 layouts printed)
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {PRINT_MODES.map((m) => {
+                  const doc = printedDocuments.find((d) => d.mode === m);
+                  if (!doc) return null;
+                  const active = printMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => handleModeChange(m)}
+                      className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
+                        active
+                          ? "border-emerald-600 bg-emerald-600 text-white shadow-xs"
+                          : "border-emerald-500/30 bg-card text-foreground hover:border-emerald-500"
+                      }`}
+                    >
+                      <Printer className="h-3.5 w-3.5 shrink-0" />
+                      <span className="font-semibold">{PRINT_MODE_SHORT_LABELS[m]}</span>
+                      <span className={active ? "text-white/90" : "text-muted-foreground"}>
+                        ({doc.selectedImages.length} imgs · ×{doc.printCount})
+                      </span>
+                      <span className={`hidden sm:inline-flex items-center gap-1 ${active ? "text-white/85" : "text-muted-foreground"}`}>
+                        <Clock className="h-3 w-3" />
+                        {formatDateTime(doc.printedAt, "MMM d, p")}
+                      </span>
+                      {doc.printedBy && (
+                        <span className={`hidden md:inline-flex items-center gap-1 ${active ? "text-white/85" : "text-muted-foreground"}`}>
+                          <User className="h-3 w-3" />
+                          {doc.printedBy}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Image Selection — Collapsible with Sticky Floating Counter */}
           <div className="space-y-3">
@@ -1080,10 +1247,10 @@ export function PrintPreview({
           >
             {/* Left: Report Content */}
             <div className="print-content">
-              {report.freeReportHtml ? (
+              {liveReport.freeReportHtml ? (
                 <div
                   className="section-text tiptap-display"
-                  dangerouslySetInnerHTML={{ __html: report.freeReportHtml }}
+                  dangerouslySetInnerHTML={{ __html: liveReport.freeReportHtml }}
                 />
               ) : (
                 <>
@@ -1236,7 +1403,7 @@ export function PrintPreview({
                           color: "#1e293b",
                           lineHeight: 1.55,
                         }}
-                        dangerouslySetInnerHTML={{ __html: report.followUp! }}
+                        dangerouslySetInnerHTML={{ __html: liveReport.followUp! }}
                       />
                     </div>
                   )}
@@ -1272,10 +1439,10 @@ export function PrintPreview({
                       >
                         Taken from{" "}
                         <strong>
-                          {report.biopsyLocation || "unspecified"}
+                          {liveReport.biopsyLocation || "unspecified"}
                         </strong>
-                        {report.biopsySentTo
-                          ? `, sent to ${report.biopsySentTo}`
+                        {liveReport.biopsySentTo
+                          ? `, sent to ${liveReport.biopsySentTo}`
                           : ""}
                       </div>
                     </div>
@@ -1555,7 +1722,7 @@ export function PrintPreview({
                     marginBottom: "2px",
                   }}
                 >
-                  {report.doctorName}
+                  {liveReport.doctorName}
                 </div>
                 <span
                   className="signature-label"

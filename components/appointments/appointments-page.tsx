@@ -1,21 +1,19 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { useMemo, useState } from 'react';
 import { CalendarDays, PlusCircle, Search } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectItem } from '@/components/ui/select';
-import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { EmptyState } from '@/components/shared/empty-state';
 import { PageHeader } from '@/components/shared/page-header';
 import { StatusBadge } from '@/components/shared/status-badge';
-import { LoadingTable } from '@/components/shared/loading-skeleton';
 import { useAppState } from '@/components/app-provider';
 import { getJoinedSessions } from '@/lib/queries';
-import { PatientSessionJoined } from '@/lib/types';
 import { formatDateTime, getProcedureLabel } from '@/lib/utils';
 import { useLocale } from '@/hooks/use-locale';
 
@@ -23,20 +21,15 @@ type DateFilter = 'today' | 'upcoming' | 'past' | 'all';
 
 export function AppointmentsPage() {
   const { t } = useLocale();
+  const router = useRouter();
   const { dataVersion, settings, role } = useAppState();
-  const [loading, setLoading] = useState(true);
-  const [rows, setRows] = useState<PatientSessionJoined[]>([]);
   const [search, setSearch] = useState('');
   const [dateFilter, setDateFilter] = useState<DateFilter>('today');
   const [doctor, setDoctor] = useState('all');
 
-  useEffect(() => {
-    setLoading(true);
-    const timer = window.setTimeout(() => {
-      setRows(getJoinedSessions());
-      setLoading(false);
-    }, 200);
-    return () => window.clearTimeout(timer);
+  const rows = useMemo(() => {
+    void dataVersion;
+    return getJoinedSessions();
   }, [dataVersion]);
 
   const filtered = useMemo(() => {
@@ -132,9 +125,7 @@ export function AppointmentsPage() {
           <CardTitle>{t.appointments.list}</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
-            <LoadingTable />
-          ) : filtered.length === 0 ? (
+          {filtered.length === 0 ? (
             <EmptyState
               icon={<CalendarDays className="h-8 w-8" />}
               title={t.appointments.noAppointments}
@@ -168,7 +159,7 @@ export function AppointmentsPage() {
                     <TableRow
                       key={item.session.id}
                       className="cursor-pointer hover:bg-muted/50"
-                      onClick={() => window.location.href = `/patients/${item.session.id}`}
+                      onClick={() => router.push(`/patients/${item.session.id}`)}
                     >
                       <TableCell className="whitespace-nowrap">{formatDateTime(item.session.scheduledAt)}</TableCell>
                       <TableCell className="font-medium">{item.patient.fullName}</TableCell>

@@ -11,6 +11,7 @@ export function Switch({ checked, onCheckedChange, className, disabled }: {
     <button
       type="button"
       role="switch"
+      dir="ltr"
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onCheckedChange(!checked)}

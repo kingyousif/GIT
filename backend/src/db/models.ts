@@ -24,7 +24,7 @@ const SessionSchema = new Schema({
   patientId: { type: String, required: true, index: true },
   procedureType: { type: String, required: true },
   doctorName: { type: String, required: true },
-  scheduledAt: { type: String, required: true },
+  scheduledAt: { type: String, required: true, index: true },
   status: { type: String, enum: ['waiting', 'in-progress', 'completed', 'cancelled'], default: 'waiting' },
   indication: { type: String, default: '' },
   preparation: { type: String, default: '' },
@@ -42,6 +42,14 @@ export const Session = mongoose.model('Session', SessionSchema);
 // ===== Report =====
 const ReportSectionSchema = new Schema({ title: String, content: String, titleColor: { type: String, default: '' } }, { _id: false });
 
+const PrintedDocumentSchema = new Schema({
+  mode: { type: String, enum: ['report-5', 'report-6', 'images-only', 'images-15'], required: true },
+  selectedImages: { type: [String], default: [] },
+  printedAt: { type: String, required: true },
+  printedBy: String,
+  printCount: { type: Number, default: 1 },
+}, { _id: false });
+
 const ReportSchema = new Schema({
   _id: { type: String, required: true },
   sessionId: { type: String, required: true, index: true },
@@ -57,8 +65,10 @@ const ReportSchema = new Schema({
   freeReportHtml: String,
   selectedImages: [String],
   printMode: String,
+  printSelections: { type: Schema.Types.Mixed, default: {} },
+  printedDocuments: { type: [PrintedDocumentSchema], default: [] },
   createdAt: { type: String, default: () => new Date().toISOString() },
-  updatedAt: { type: String, default: () => new Date().toISOString() },
+  updatedAt: { type: String, default: () => new Date().toISOString(), index: true },
   status: { type: String, enum: ['draft', 'final'], default: 'draft' },
 }, { timestamps: false, versionKey: false });
 

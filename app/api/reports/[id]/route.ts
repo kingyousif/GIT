@@ -16,6 +16,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   return handleProxy(request, await reportPath(params));
 }
 
+export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  return handleProxy(request, await reportPath(params));
+}
+
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   return handleProxy(request, await reportPath(params));
 }

@@ -12,9 +12,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { EmptyState } from '@/components/shared/empty-state';
 import { PageHeader } from '@/components/shared/page-header';
 import { StatusBadge } from '@/components/shared/status-badge';
-import { LoadingTable } from '@/components/shared/loading-skeleton';
 import { useAppState } from '@/components/app-provider';
-import { getPatients, getSessions, getReportsForSession } from '@/lib/queries';
+import { getPatients, getReports, getSessions } from '@/lib/queries';
 import { Patient, ProcedureSession } from '@/lib/types';
 import { formatAge, formatDateTime, getProcedureLabel, isSameProcedureType } from '@/lib/utils';
 import { useLocale } from '@/hooks/use-locale';
@@ -35,11 +34,9 @@ export function PatientsTablePage() {
   const { t } = useLocale();
   const router = useRouter();
   const { dataVersion, settings } = useAppState();
-  const [loading, setLoading] = useState(true);
-  const [rows, setRows] = useState<PatientWithSessions[]>([]);
   const [selectedPatientId, setSelectedPatientId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
-  
+
   // Filters
   const [search, setSearch] = useState('');
   const [procedureType, setProcedureType] = useState('all');
@@ -47,35 +44,45 @@ export function PatientsTablePage() {
   const [doctor, setDoctor] = useState('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-  
+
   // Sort & Page
   const [sortKey, setSortKey] = useState<SortKey>('fullName');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState(1);
 
-  useEffect(() => {
-    setLoading(true);
-    const timer = window.setTimeout(() => {
-      const patients = getPatients();
-      const sessions = getSessions();
-      
-      const mapped: PatientWithSessions[] = patients.map((patient) => {
-        const patientSessions = sessions
-          .filter((s) => s.patientId === patient.id)
-          .sort((a, b) => new Date(b.scheduledAt).getTime() - new Date(a.scheduledAt).getTime());
-        
-        return {
-          patient,
-          sessions: patientSessions,
-          lastSessionDate: patientSessions[0]?.scheduledAt || null,
-          lastProcedure: patientSessions[0]?.procedureType || null,
-        };
-      });
+  // O(N) grouped patient rows & report counts (instant, zero artificial delay)
+  const { rows, reportCountsBySession } = useMemo(() => {
+    void dataVersion;
+    const patients = getPatients();
+    const sessions = getSessions();
+    const reports = getReports();
 
-      setRows(mapped);
-      setLoading(false);
-    }, 250);
-    return () => window.clearTimeout(timer);
+    const sessionsByPatient = new Map<string, ProcedureSession[]>();
+    for (const s of sessions) {
+      const list = sessionsByPatient.get(s.patientId);
+      if (list) list.push(s);
+      else sessionsByPatient.set(s.patientId, [s]);
+    }
+
+    const reportCounts = new Map<string, number>();
+    for (const r of reports) {
+      reportCounts.set(r.sessionId, (reportCounts.get(r.sessionId) ?? 0) + 1);
+    }
+
+    const mapped: PatientWithSessions[] = patients.map((patient) => {
+      const patientSessions = (sessionsByPatient.get(patient.id) ?? []).sort(
+        (a, b) => new Date(b.scheduledAt).getTime() - new Date(a.scheduledAt).getTime(),
+      );
+
+      return {
+        patient,
+        sessions: patientSessions,
+        lastSessionDate: patientSessions[0]?.scheduledAt || null,
+        lastProcedure: patientSessions[0]?.procedureType || null,
+      };
+    });
+
+    return { rows: mapped, reportCountsBySession: reportCounts };
   }, [dataVersion]);
 
   // If selected patient disappears or is filtered out, we deselect
@@ -152,7 +159,7 @@ export function PatientsTablePage() {
     });
 
     return result;
-  }, [doctor, fromDate, procedureType, rows, search, sortDirection, sortKey, status, toDate]);
+  }, [doctor, fromDate, procedureType, rows, search, settings?.procedures, sortDirection, sortKey, status, toDate]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paginated = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -251,9 +258,7 @@ export function PatientsTablePage() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
-            <LoadingTable />
-          ) : filtered.length === 0 ? (
+          {filtered.length === 0 ? (
             <EmptyState
               icon={<UsersIcon />}
               title="No patients found"
@@ -381,7 +386,7 @@ export function PatientsTablePage() {
                       </TableHeader>
                       <TableBody>
                         {selectedRow.sessions.map((session) => {
-                          const reportsCount = getReportsForSession(session.id).length;
+                          const reportsCount = reportCountsBySession.get(session.id) ?? 0;
                           return (
                             <TableRow
                               key={session.id}

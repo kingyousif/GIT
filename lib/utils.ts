@@ -104,8 +104,18 @@ export function isSameProcedureType(
       : undefined);
 
   if (list && list.length > 0) {
-    const matchA = list.find((p) => p.id === a || p.label === a || isSameProcedureType(p.id, a) || isSameProcedureType(p.label, a));
-    const matchB = list.find((p) => p.id === b || p.label === b || isSameProcedureType(p.id, b) || isSameProcedureType(p.label, b));
+    const matchA = list.find(
+      (p) =>
+        p.id === a ||
+        p.label === a ||
+        (normA && (normalizeProcedureType(p.id) === normA || normalizeProcedureType(p.label) === normA))
+    );
+    const matchB = list.find(
+      (p) =>
+        p.id === b ||
+        p.label === b ||
+        (normB && (normalizeProcedureType(p.id) === normB || normalizeProcedureType(p.label) === normB))
+    );
     if (matchA && matchB && matchA.id === matchB.id) return true;
   }
 

@@ -84,11 +84,16 @@ export function NewPatientForm() {
   const [questionnaireProcLabel, setQuestionnaireProcLabel] = useState('');
 
   useEffect(() => {
+    if (settings && !currentDoctor) {
+      setValue('doctorName', defaultDoctor || settings.doctors[0] || '');
+    }
+  }, [currentDoctor, defaultDoctor, setValue, settings]);
+
+  useEffect(() => {
     if (settings) {
-      if (!currentDoctor) setValue('doctorName', defaultDoctor || settings.doctors[0] || '');
       setValue('preparation', settings.defaultPreparations[selectedProcedure] ?? '');
     }
-  }, [currentDoctor, defaultDoctor, selectedProcedure, setValue, settings]);
+  }, [selectedProcedure, setValue, settings]);
 
   const onSubmit = async (values: PatientRegistrationFormValues) => {
     const found = getPatientByCode(values.patientCode);
@@ -177,13 +182,13 @@ export function NewPatientForm() {
             <div className="space-y-2">
               <Label htmlFor="patientCode">{t.newPatient.patientCode}</Label>
               <Input id="patientCode" placeholder={t.newPatient.patientCodePlaceholder} {...register('patientCode')} />
-              {errors.patientCode ? <p className="text-sm text-rose-600">{errors.patientCode.message}</p> : null}
+              {errors.patientCode ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.patientCode.message}</p> : null}
             </div>
 
             <div className="space-y-2">
               <Label htmlFor="fullName">{t.newPatient.fullName}</Label>
               <Input id="fullName" placeholder={t.newPatient.fullNamePlaceholder} {...register('fullName')} />
-              {errors.fullName ? <p className="text-sm text-rose-600">{errors.fullName.message}</p> : null}
+              {errors.fullName ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.fullName.message}</p> : null}
             </div>
 
             <BirthDateAgeFields
@@ -205,13 +210,13 @@ export function NewPatientForm() {
                   <input type="radio" value="female" {...register('gender')} /> {t.newPatient.female}
                 </label>
               </div>
-              {errors.gender ? <p className="text-sm text-rose-600">{errors.gender.message}</p> : null}
+              {errors.gender ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.gender.message}</p> : null}
             </div>
 
             <div className="space-y-2">
               <Label htmlFor="phone">{t.newPatient.phone}</Label>
               <Input id="phone" placeholder={t.newPatient.phonePlaceholder} {...register('phone')} />
-              {errors.phone ? <p className="text-sm text-rose-600">{errors.phone.message}</p> : null}
+              {errors.phone ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.phone.message}</p> : null}
             </div>
 
             <div className="space-y-2">
@@ -246,7 +251,7 @@ export function NewPatientForm() {
                   </Select>
                 )}
               />
-              {errors.procedureType ? <p className="text-sm text-rose-600">{errors.procedureType.message}</p> : null}
+              {errors.procedureType ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.procedureType.message}</p> : null}
             </div>
 
             <div className="space-y-2">
@@ -264,13 +269,13 @@ export function NewPatientForm() {
                   </Select>
                 )}
               />
-              {errors.doctorName ? <p className="text-sm text-rose-600">{errors.doctorName.message}</p> : null}
+              {errors.doctorName ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.doctorName.message}</p> : null}
             </div>
 
             <div className="space-y-2">
               <Label htmlFor="scheduledAt">{t.newPatient.dateTime}</Label>
               <Input id="scheduledAt" type="datetime-local" {...register('scheduledAt')} />
-              {errors.scheduledAt ? <p className="text-sm text-rose-600">{errors.scheduledAt.message}</p> : null}
+              {errors.scheduledAt ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.scheduledAt.message}</p> : null}
             </div>
 
             <div className="space-y-2">
@@ -315,13 +320,13 @@ export function NewPatientForm() {
             <div className="space-y-2 md:col-span-2">
               <Label htmlFor="indication">{t.newPatient.indication}</Label>
               <Textarea id="indication" placeholder={t.newPatient.indicationPlaceholder} {...register('indication')} />
-              {errors.indication ? <p className="text-sm text-rose-600">{errors.indication.message}</p> : null}
+              {errors.indication ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.indication.message}</p> : null}
             </div>
 
             <div className="space-y-2 md:col-span-2">
               <Label htmlFor="preparation">{t.newPatient.preparation}</Label>
               <Textarea id="preparation" placeholder={t.newPatient.preparationPlaceholder} {...register('preparation')} />
-              {errors.preparation ? <p className="text-sm text-rose-600">{errors.preparation.message}</p> : null}
+              {errors.preparation ? <p className="text-sm text-rose-600 dark:text-rose-400">{errors.preparation.message}</p> : null}
             </div>
           </CardContent>
         </Card>

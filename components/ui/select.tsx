@@ -43,7 +43,7 @@ export function SelectItem({ value, children }: { value: string; children: React
       value={value}
       style={{
         backgroundColor: 'var(--card)',
-        color: 'var(--fg)',
+        color: 'var(--foreground)',
       }}
     >
       {children}

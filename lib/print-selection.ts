@@ -1,6 +1,15 @@
-import type { MediaFile } from '@/lib/types';
+import type { MediaFile, PrintMode, PrintedDocumentRecord, Report } from '@/lib/types';
 
-export type PrintMode = 'report-5' | 'report-6' | 'images-only' | 'images-15';
+export type { PrintMode };
+
+export const PRINT_MODES: PrintMode[] = ['report-5', 'report-6', 'images-only', 'images-15'];
+
+export const PRINT_MODE_SHORT_LABELS: Record<PrintMode, string> = {
+  'report-5': 'Report + 5',
+  'report-6': 'Report + 6',
+  'images-only': '12 Images',
+  'images-15': '15 Images',
+};
 
 export type PrintPick = {
   id: string;
@@ -8,7 +17,7 @@ export type PrintPick = {
 };
 
 export type StoredPrintVisit = {
-  version: 3;
+  version: 4;
   mode: PrintMode;
   selections: Partial<Record<PrintMode, PrintPick[]>>;
   allPicks?: PrintPick[];
@@ -25,7 +34,7 @@ function modeKey(id: string, mode: string) {
   return `endo_print_sel_${id}_${mode}`;
 }
 
-function isPrintMode(value: unknown): value is PrintMode {
+export function isPrintMode(value: unknown): value is PrintMode {
   return (
     value === 'report-5' ||
     value === 'report-6' ||
@@ -78,101 +87,141 @@ export function getModeLimit(mode: PrintMode) {
   }
 }
 
+/**
+ * Extract per-mode saved selections from a server Report document.
+ * Merges `report.printSelections`, `report.printedDocuments`, and legacy `report.selectedImages`.
+ */
+export function extractServerPrintSelections(
+  report?: Report | null,
+): Partial<Record<PrintMode, string[]>> {
+  const result: Partial<Record<PrintMode, string[]>> = {};
+  if (!report) return result;
+
+  if (report.printSelections && typeof report.printSelections === 'object') {
+    for (const mode of PRINT_MODES) {
+      const ids = report.printSelections[mode];
+      if (Array.isArray(ids)) {
+        result[mode] = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
+      }
+    }
+  }
+
+  // Backfill from printedDocuments if a mode was printed but not in printSelections
+  if (Array.isArray(report.printedDocuments)) {
+    for (const doc of report.printedDocuments) {
+      if (isPrintMode(doc.mode) && result[doc.mode] === undefined && Array.isArray(doc.selectedImages)) {
+        result[doc.mode] = doc.selectedImages.filter(
+          (id): id is string => typeof id === 'string' && id.length > 0,
+        );
+      }
+    }
+  }
+
+  // Backfill legacy single `selectedImages` + `printMode`
+  if (Array.isArray(report.selectedImages) && report.selectedImages.length > 0) {
+    const legacyMode: PrintMode = isPrintMode(report.printMode) ? report.printMode : 'report-5';
+    if (result[legacyMode] === undefined) {
+      result[legacyMode] = report.selectedImages;
+    }
+  }
+
+  return result;
+}
+
+export function getPrintedDocumentForMode(
+  report: Report | null | undefined,
+  mode: PrintMode,
+): PrintedDocumentRecord | undefined {
+  return report?.printedDocuments?.find((doc) => doc.mode === mode);
+}
+
 export function loadPrintVisit(
   contextId: string,
   media: MediaFile[] = [],
   initialImageIds?: string[],
   initialMode?: string,
+  serverSelections?: Partial<Record<PrintMode, string[]>>,
 ): StoredPrintVisit {
   const cached = memory.get(contextId);
   if (cached) {
-    if (initialImageIds?.length && (!cached.allPicks?.length || cached.allPicks.length === 0)) {
-      cached.allPicks = idsToPicks(initialImageIds, media);
-      if (isPrintMode(initialMode)) cached.mode = initialMode;
-      cached.selections[cached.mode] = idsToPicks(initialImageIds, media).slice(0, getModeLimit(cached.mode));
+    // Hydrate any server selections not yet present locally
+    if (serverSelections) {
+      for (const m of PRINT_MODES) {
+        if (serverSelections[m] !== undefined) {
+          cached.selections[m] = idsToPicks(serverSelections[m], media);
+        }
+      }
     }
     return cached;
   }
 
   const stored = readJson(visitKey(contextId));
-  if (
-    stored &&
-    typeof stored === 'object' &&
-    ((stored as any).version === 2 || (stored as any).version === 3)
-  ) {
-    const visit = stored as StoredPrintVisit;
-    const mode = isPrintMode(initialMode)
-      ? initialMode
-      : isPrintMode(visit.mode)
-        ? visit.mode
-        : 'report-5';
-
-    const selections: StoredPrintVisit['selections'] = visit.selections ?? {};
-    let allPicks = Array.isArray(visit.allPicks) ? visit.allPicks : [];
-
-    if (initialImageIds?.length && allPicks.length === 0) {
-      allPicks = idsToPicks(initialImageIds, media);
-      selections[mode] = allPicks.slice(0, getModeLimit(mode));
-    }
-
-    const next: StoredPrintVisit = {
-      version: 3,
-      mode,
-      selections,
-      allPicks,
-      updatedAt: visit.updatedAt || new Date().toISOString(),
-    };
-    memory.set(contextId, next);
-    return next;
-  }
-
-  // Fallback: check legacy session keys or initialImageIds
-  const storedMode = readJson(`endo_print_mode_${contextId}`);
-  const mode: PrintMode = isPrintMode(initialMode)
-    ? initialMode
-    : isPrintMode(storedMode)
-      ? storedMode
-      : 'report-5';
-
+  let mode: PrintMode = isPrintMode(initialMode) ? initialMode : 'report-5';
   const selections: StoredPrintVisit['selections'] = {};
-  const modes: PrintMode[] = ['report-5', 'report-6', 'images-only', 'images-15'];
-  for (const nextMode of modes) {
-    const raw = readJson(modeKey(contextId, nextMode));
-    if (Array.isArray(raw)) selections[nextMode] = idsToPicks(raw, media);
+  let allPicks: PrintPick[] = [];
+  let updatedAt = new Date().toISOString();
+
+  if (stored && typeof stored === 'object' && Number((stored as any).version) >= 2) {
+    const visit = stored as StoredPrintVisit;
+    if (!isPrintMode(initialMode) && isPrintMode(visit.mode)) {
+      mode = visit.mode;
+    }
+    if (visit.selections) {
+      for (const m of PRINT_MODES) {
+        if (Array.isArray(visit.selections[m])) {
+          selections[m] = visit.selections[m];
+        }
+      }
+    }
+    if (Array.isArray(visit.allPicks)) {
+      allPicks = visit.allPicks;
+    }
+    if (visit.updatedAt) updatedAt = visit.updatedAt;
+  } else {
+    // Legacy per-mode localStorage keys
+    const storedMode = readJson(`endo_print_mode_${contextId}`);
+    if (!isPrintMode(initialMode) && isPrintMode(storedMode)) {
+      mode = storedMode;
+    }
+    for (const nextMode of PRINT_MODES) {
+      const raw = readJson(modeKey(contextId, nextMode));
+      if (Array.isArray(raw)) selections[nextMode] = idsToPicks(raw, media);
+    }
   }
 
-  let allPicks: PrintPick[] = [];
-  if (initialImageIds?.length) {
-    allPicks = idsToPicks(initialImageIds, media);
-    if (!selections[mode]?.length) {
-      selections[mode] = allPicks.slice(0, getModeLimit(mode));
-    }
-  } else {
-    for (const m of modes) {
-      if (selections[m]?.length) {
-        for (const pick of selections[m]!) {
-          if (!allPicks.some((p) => p.id === pick.id)) {
-            allPicks.push(pick);
-          }
-        }
+  // Server selections ALWAYS take precedence so all PCs see the shared saved choices
+  if (serverSelections) {
+    for (const m of PRINT_MODES) {
+      if (serverSelections[m] !== undefined) {
+        selections[m] = idsToPicks(serverSelections[m], media);
       }
     }
   }
 
-  const result: StoredPrintVisit = {
-    version: 3,
+  if (initialImageIds?.length && allPicks.length === 0) {
+    allPicks = idsToPicks(initialImageIds, media);
+    if (selections[mode] === undefined) {
+      selections[mode] = allPicks.slice(0, getModeLimit(mode));
+    }
+  }
+
+  const next: StoredPrintVisit = {
+    version: 4,
     mode,
     selections,
     allPicks,
-    updatedAt: new Date().toISOString(),
+    updatedAt,
   };
-  memory.set(contextId, result);
-  writeJson(visitKey(contextId), result);
-  return result;
+  memory.set(contextId, next);
+  return next;
 }
 
 export function savePrintVisit(contextId: string, visit: StoredPrintVisit) {
-  const next = { ...visit, version: 3 as const, updatedAt: new Date().toISOString() };
+  const next: StoredPrintVisit = {
+    ...visit,
+    version: 4,
+    updatedAt: new Date().toISOString(),
+  };
   memory.set(contextId, next);
   writeJson(visitKey(contextId), next);
   writeJson(`endo_print_mode_${contextId}`, next.mode);
@@ -209,12 +258,16 @@ export function resolvePrintPicks(
   return resolved;
 }
 
-export function hasStoredPrintPicks(contextId: string, mode: PrintMode) {
+export function hasStoredPrintPicks(
+  contextId: string,
+  mode: PrintMode,
+  serverSelections?: Partial<Record<PrintMode, string[]>>,
+) {
+  if (serverSelections && serverSelections[mode] && serverSelections[mode]!.length > 0) {
+    return true;
+  }
   const visit = loadPrintVisit(contextId);
-  return Boolean(
-    (visit.selections[mode] && visit.selections[mode]!.length > 0) ||
-      (visit.allPicks && visit.allPicks.length > 0),
-  );
+  return Boolean(visit.selections[mode] && visit.selections[mode]!.length > 0);
 }
 
 export function toPrintPicks(ids: string[], media: MediaFile[]): PrintPick[] {
@@ -224,6 +277,10 @@ export function toPrintPicks(ids: string[], media: MediaFile[]): PrintPick[] {
   });
 }
 
+/**
+ * Remember the user's chosen images for THIS specific print mode WITHOUT clobbering
+ * the user's explicitly saved selections for the other 3 print modes!
+ */
 export function rememberPrintSelection(
   contextId: string,
   mode: PrintMode,
@@ -236,9 +293,7 @@ export function rememberPrintSelection(
   const newPicks = toPrintPicks(ids, media);
   visit.selections[mode] = newPicks;
 
-  // Keep allPicks synchronized:
-  // - Retain the chosen IDs in user's order
-  // - Append any other previously chosen picks that weren't in this mode's slice
+  // Keep allPicks as a convenient pool for modes that have NOT been configured yet
   const chosenIds = new Set(ids);
   const mergedPicks = [...newPicks];
   if (visit.allPicks) {
@@ -249,13 +304,6 @@ export function rememberPrintSelection(
     }
   }
   visit.allPicks = mergedPicks;
-
-  // Synchronize across all 4 templates up to each limit so switching templates retains the chosen images
-  const modes: PrintMode[] = ['report-5', 'report-6', 'images-only', 'images-15'];
-  for (const otherMode of modes) {
-    const otherLimit = getModeLimit(otherMode);
-    visit.selections[otherMode] = mergedPicks.slice(0, otherLimit);
-  }
 
   savePrintVisit(contextId, visit);
   if (secondaryContextId && secondaryContextId !== contextId) {
@@ -270,76 +318,50 @@ export function restorePrintSelection(
   limit: number,
   initialImageIds?: string[],
   secondaryContextId?: string,
+  serverSelections?: Partial<Record<PrintMode, string[]>>,
 ): string[] {
-  const visit = loadPrintVisit(contextId, media, initialImageIds);
+  const visit = loadPrintVisit(contextId, media, initialImageIds, undefined, serverSelections);
   if (visit.mode !== mode) {
     visit.mode = mode;
     savePrintVisit(contextId, visit);
-    if (secondaryContextId && secondaryContextId !== contextId) {
-      savePrintVisit(secondaryContextId, visit);
-    }
   }
 
-  // 1. If explicit picks exist for this mode, resolve and return
-  if (visit.selections[mode]?.length) {
+  // 1. Explicit server-persisted picks for THIS exact mode (shared across all PCs!)
+  if (serverSelections && serverSelections[mode] !== undefined) {
+    if (serverSelections[mode]!.length === 0) return [];
+    const resolved = resolvePrintPicks(idsToPicks(serverSelections[mode], media), media, limit);
+    if (resolved.length > 0) return resolved;
+  }
+
+  // 2. Explicit local picks for THIS exact mode
+  if (visit.selections[mode] !== undefined) {
+    if (visit.selections[mode]!.length === 0) return [];
     const resolved = resolvePrintPicks(visit.selections[mode], media, limit);
     if (resolved.length > 0) return resolved;
   }
 
-  // 2. Check allPicks (accumulated from user's selections across all 4 templates)
-  if (visit.allPicks?.length) {
-    const resolved = resolvePrintPicks(visit.allPicks, media, limit);
-    if (resolved.length > 0) {
-      visit.selections[mode] = toPrintPicks(resolved, media);
-      savePrintVisit(contextId, visit);
-      return resolved;
-    }
-  }
-
-  // 3. Check any other template's selections
-  const modes: PrintMode[] = ['report-5', 'report-6', 'images-only', 'images-15'];
-  for (const otherMode of modes) {
-    if (otherMode !== mode && visit.selections[otherMode]?.length) {
-      const resolved = resolvePrintPicks(visit.selections[otherMode], media, limit);
-      if (resolved.length > 0) {
-        visit.selections[mode] = toPrintPicks(resolved, media);
-        savePrintVisit(contextId, visit);
-        return resolved;
-      }
-    }
-  }
-
-  // 4. Check initialImageIds (from report.selectedImages)
+  // 3. Fallback to initialImageIds (legacy report.selectedImages)
   if (initialImageIds?.length) {
     const picks = idsToPicks(initialImageIds, media);
     const resolved = resolvePrintPicks(picks, media, limit);
-    if (resolved.length > 0) {
-      visit.selections[mode] = toPrintPicks(resolved, media);
-      visit.allPicks = picks;
-      savePrintVisit(contextId, visit);
-      return resolved;
-    }
+    if (resolved.length > 0) return resolved;
   }
 
-  // 5. Check secondaryContextId if provided
+  // 4. Fallback to accumulated allPicks if this mode has never been explicitly configured
+  if (visit.allPicks?.length) {
+    const resolved = resolvePrintPicks(visit.allPicks, media, limit);
+    if (resolved.length > 0) return resolved;
+  }
+
+  // 5. Fallback to secondaryContextId (session-level cache)
   if (secondaryContextId && secondaryContextId !== contextId) {
     const secVisit = loadPrintVisit(secondaryContextId, media);
     if (secVisit.selections[mode]?.length) {
       const resolved = resolvePrintPicks(secVisit.selections[mode], media, limit);
       if (resolved.length > 0) return resolved;
     }
-    if (secVisit.allPicks?.length) {
-      const resolved = resolvePrintPicks(secVisit.allPicks, media, limit);
-      if (resolved.length > 0) return resolved;
-    }
   }
 
-  // 6. Default to first images from media gallery
-  const defaultIds = media.slice(0, limit).map((item) => item.id);
-  visit.selections[mode] = toPrintPicks(defaultIds, media);
-  if (!visit.allPicks?.length) {
-    visit.allPicks = toPrintPicks(defaultIds, media);
-  }
-  savePrintVisit(contextId, visit);
-  return defaultIds;
+  // 6. Default to first N images from media gallery
+  return media.slice(0, limit).map((item) => item.id);
 }

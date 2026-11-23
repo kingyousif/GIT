@@ -78,7 +78,7 @@ export function BirthDateAgeFields({
               value={dateOfBirth}
               onChange={(event) => handleDateChange(event.target.value)}
             />
-            {dateError ? <p className="text-sm text-rose-600">{dateError}</p> : null}
+            {dateError ? <p className="text-sm text-rose-600 dark:text-rose-400">{dateError}</p> : null}
           </div>
 
           <div className="flex items-center justify-center px-2 py-1 md:flex-col md:px-0">
@@ -108,7 +108,7 @@ export function BirthDateAgeFields({
               />
               <span className="shrink-0 text-sm font-medium text-muted-foreground">{t.common.years}</span>
             </div>
-            {ageError ? <p className="text-sm text-rose-600">{ageError}</p> : null}
+            {ageError ? <p className="text-sm text-rose-600 dark:text-rose-400">{ageError}</p> : null}
           </div>
         </div>
       </div>

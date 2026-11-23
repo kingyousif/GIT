@@ -6,12 +6,15 @@ import { z } from "zod";
 import { toast } from "sonner";
 import {
   Activity,
+  BookmarkCheck,
+  CheckCircle2,
   FileText,
   Image as ImageIcon,
   Info,
   Pencil,
   PlusCircle,
   Printer,
+  Trash2,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -60,9 +63,16 @@ import { BirthDateAgeFields } from "@/components/patients/birth-date-age-fields"
 import {
   MediaFile,
   PatientSessionJoined,
+  PrintMode,
   ProcedureType,
   Report,
 } from "@/lib/types";
+import {
+  extractServerPrintSelections,
+  isPrintMode,
+  PRINT_MODES,
+  PRINT_MODE_SHORT_LABELS,
+} from "@/lib/print-selection";
 import { useLocale } from "@/hooks/use-locale";
 
 const editSchema = z.object({
@@ -138,6 +148,7 @@ export function PatientSessionPage() {
   const [isCreatingReport, setIsCreatingReport] = useState(false);
   const [selectedPrintReportId, setSelectedPrintReportId] =
     useState<string>("");
+  const [selectedPrintMode, setSelectedPrintMode] = useState<PrintMode | undefined>(undefined);
 
   const sessionReports = useMemo(() => {
     if (!record?.session?.id) return [];
@@ -152,11 +163,44 @@ export function PatientSessionPage() {
     );
   }, [sessionReports, selectedPrintReportId]);
 
+  // Honor deep links ?tab=print&reportId=...&mode=...
+  const urlReportId = searchParams.get("reportId");
+  const urlMode = searchParams.get("mode");
   useEffect(() => {
-    if (sessionReports.length > 0 && !selectedPrintReportId) {
+    if (urlReportId && sessionReports.some((r) => r.id === urlReportId)) {
+      setSelectedPrintReportId(urlReportId);
+    } else if (sessionReports.length > 0 && !selectedPrintReportId) {
       setSelectedPrintReportId(sessionReports[0].id);
     }
-  }, [sessionReports, selectedPrintReportId]);
+    if (isPrintMode(urlMode)) {
+      setSelectedPrintMode(urlMode);
+    }
+  }, [sessionReports, selectedPrintReportId, urlReportId, urlMode]);
+
+  const openPrintForReport = (reportId: string, mode?: PrintMode) => {
+    setSelectedPrintReportId(reportId);
+    setSelectedPrintMode(mode);
+    const modeQuery = mode ? `&mode=${encodeURIComponent(mode)}` : "";
+    router.replace(
+      `/patients/${record?.session.id ?? params.id}?tab=print&reportId=${encodeURIComponent(reportId)}${modeQuery}`,
+    );
+  };
+
+  // Silently refresh fresh server state when navigating to a patient session
+  // so changes (reports, print selections, printed badges) made on another PC show immediately.
+  useEffect(() => {
+    let cancelled = false;
+    ensureJoinedSession(params.id, true)
+      .then((fresh) => {
+        if (!cancelled && fresh) {
+          void refreshData({ refetch: false });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [params.id, refreshData]);
 
   useEffect(() => {
     let cancelled = false;
@@ -460,7 +504,7 @@ export function PatientSessionPage() {
             patientCode={record.patient.patientCode}
             procedureType={record.session.procedureType}
             scheduledAt={record.session.scheduledAt}
-            onMediaChanged={() => refreshData({ refetch: false })}
+            onMediaListChange={setMedia}
             onOpenPrint={() =>
               router.replace(`/patients/${record.session.id}?tab=print`)
             }
@@ -500,97 +544,141 @@ export function PatientSessionPage() {
                           <TableHead>Doctor Name</TableHead>
                           <TableHead>Last Updated</TableHead>
                           <TableHead>Status</TableHead>
+                          <TableHead>Printed / Saved Documents</TableHead>
                           <TableHead className="text-right">Actions</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {sessionReports.map((r, idx) => (
-                          <TableRow key={r.id}>
-                            <TableCell className="font-medium text-primary">
-                              Report #{idx + 1}
-                            </TableCell>
-                            <TableCell>{r.doctorName}</TableCell>
-                            <TableCell>{formatDateTime(r.updatedAt)}</TableCell>
-                            <TableCell>
-                              <StatusBadge
-                                status={
-                                  r.status === "final"
-                                    ? "completed"
-                                    : "in-progress"
-                                }
-                              />
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <div className="flex justify-end gap-2">
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => {
-                                    setEditorReport(r);
-                                    setIsCreatingReport(false);
-                                  }}
-                                  className="h-8 px-2 flex items-center gap-1"
-                                >
-                                  <Pencil className="h-3 w-3" /> Edit
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => {
-                                    setSelectedPrintReportId(r.id);
-                                    router.replace(
-                                      `/patients/${record.session.id}?tab=print`,
-                                    );
-                                  }}
-                                  className="h-8 px-2 flex items-center gap-1"
-                                >
-                                  <Printer className="h-3 w-3" /> Print
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={async () => {
-                                    if (
-                                      !confirm(
-                                        "Are you sure you want to delete this report?",
+                        {sessionReports.map((r, idx) => {
+                          const printedDocs = r.printedDocuments ?? [];
+                          const savedSel = extractServerPrintSelections(r);
+                          const savedOnlyModes = PRINT_MODES.filter(
+                            (m) =>
+                              !printedDocs.some((d) => d.mode === m) &&
+                              (savedSel[m]?.length ?? 0) > 0,
+                          );
+                          return (
+                            <TableRow key={r.id}>
+                              <TableCell className="font-medium text-primary">
+                                Report #{idx + 1}
+                              </TableCell>
+                              <TableCell>{r.doctorName}</TableCell>
+                              <TableCell>{formatDateTime(r.updatedAt)}</TableCell>
+                              <TableCell>
+                                <StatusBadge
+                                  status={
+                                    r.status === "final"
+                                      ? "completed"
+                                      : "in-progress"
+                                  }
+                                />
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {printedDocs.map((doc) => (
+                                    <button
+                                      key={doc.mode}
+                                      type="button"
+                                      onClick={() => openPrintForReport(r.id, doc.mode)}
+                                      title={`Printed ${doc.printCount}× · Last: ${formatDateTime(doc.printedAt)}${doc.printedBy ? ` by ${doc.printedBy}` : ""} — Click to view or reprint`}
+                                      className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 transition hover:bg-emerald-500/20 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                      <span>{PRINT_MODE_SHORT_LABELS[doc.mode]}</span>
+                                      <span className="opacity-75">
+                                        ({doc.selectedImages.length}
+                                        {doc.printCount > 1 ? ` · ×${doc.printCount}` : ""})
+                                      </span>
+                                    </button>
+                                  ))}
+                                  {savedOnlyModes.map((mode) => (
+                                    <button
+                                      key={mode}
+                                      type="button"
+                                      onClick={() => openPrintForReport(r.id, mode)}
+                                      title={`Saved ${savedSel[mode]?.length ?? 0} selected images for ${PRINT_MODE_SHORT_LABELS[mode]} — Click to open & print`}
+                                      className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary transition hover:bg-primary/20 cursor-pointer"
+                                    >
+                                      <BookmarkCheck className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        {PRINT_MODE_SHORT_LABELS[mode]} ({savedSel[mode]?.length ?? 0})
+                                      </span>
+                                    </button>
+                                  ))}
+                                  {printedDocs.length === 0 && savedOnlyModes.length === 0 && (
+                                    <span className="text-xs text-muted-foreground">
+                                      Not printed yet
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <div className="flex justify-end gap-2">
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      setEditorReport(r);
+                                      setIsCreatingReport(false);
+                                    }}
+                                    className="h-8 px-2 flex items-center gap-1"
+                                  >
+                                    <Pencil className="h-3 w-3" /> Edit
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => openPrintForReport(r.id)}
+                                    className="h-8 px-2 flex items-center gap-1"
+                                  >
+                                    <Printer className="h-3 w-3" /> Print
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={async () => {
+                                      if (
+                                        !confirm(
+                                          "Are you sure you want to delete this report?",
+                                        )
                                       )
-                                    )
-                                      return;
-                                    try {
-                                      await deleteReport(r.id);
-                                      const snapshot = media.find(
-                                        (item) =>
-                                          item.type === "report" &&
-                                          item.reportId === r.id,
-                                      );
-                                      if (snapshot)
-                                        await deleteMediaItemAsync(
-                                          snapshot.id,
-                                          record.session.id,
+                                        return;
+                                      try {
+                                        await deleteReport(r.id);
+                                        const snapshot = media.find(
+                                          (item) =>
+                                            item.type === "report" &&
+                                            item.reportId === r.id,
                                         );
-                                      if (selectedPrintReportId === r.id)
-                                        setSelectedPrintReportId("");
-                                      await refreshData();
-                                      toast.success(
-                                        "Report deleted successfully.",
-                                      );
-                                    } catch (error) {
-                                      console.error(error);
-                                      toast.error(
-                                        error instanceof Error
-                                          ? error.message
-                                          : "Unable to delete report.",
-                                      );
-                                    }
-                                  }}
-                                  className="h-8 px-2 text-rose-600 hover:text-rose-700 hover:bg-rose-50 border-rose-200 hover:border-rose-300"
-                                >
-                                  🗑️ Delete
-                                </Button>
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        ))}
+                                        if (snapshot)
+                                          await deleteMediaItemAsync(
+                                            snapshot.id,
+                                            record.session.id,
+                                          );
+                                        if (selectedPrintReportId === r.id)
+                                          setSelectedPrintReportId("");
+                                        await refreshData();
+                                        toast.success(
+                                          "Report deleted successfully.",
+                                        );
+                                      } catch (error) {
+                                        console.error(error);
+                                        toast.error(
+                                          error instanceof Error
+                                            ? error.message
+                                            : "Unable to delete report.",
+                                        );
+                                      }
+                                    }}
+                                    className="h-8 px-2 text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 border-rose-200 dark:border-rose-500/30 hover:border-rose-300"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" /> Delete
+                                  </Button>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
                       </TableBody>
                     </Table>
                   </div>
@@ -613,7 +701,11 @@ export function PatientSessionPage() {
                   {isCreatingReport ? "Creating New Report" : `Editing Report`}
                 </div>
               </div>
-              <Tabs defaultValue="structured" className="space-y-4">
+              <Tabs
+                key={editorReport?.id ?? "new-report"}
+                defaultValue={editorReport?.freeReportHtml ? "free" : "structured"}
+                className="space-y-4"
+              >
                 <TabsList>
                   <TabsTrigger value="structured">
                     {t.freeReport.structuredTab}
@@ -629,7 +721,7 @@ export function PatientSessionPage() {
                     onAfterSave={async (saved) => {
                       setSelectedPrintReportId(saved.id);
                       await refreshData();
-                      if (saved.status === 'final') {
+                      if (saved.status === "final") {
                         setEditorReport(null);
                         setIsCreatingReport(false);
                       } else {
@@ -637,11 +729,9 @@ export function PatientSessionPage() {
                         setIsCreatingReport(false);
                       }
                     }}
-                    onOpenPrint={(saved) => {
-                      setSelectedPrintReportId(saved.id);
-                      router.replace(
-                        `/patients/${record.session.id}?tab=print`,
-                      );
+                    onOpenPrint={async (saved) => {
+                      await refreshData({ refetch: false });
+                      openPrintForReport(saved.id);
                     }}
                   />
                 </TabsContent>
@@ -654,7 +744,7 @@ export function PatientSessionPage() {
                     onAfterSave={async (saved) => {
                       setSelectedPrintReportId(saved.id);
                       await refreshData();
-                      if (saved.status === 'final') {
+                      if (saved.status === "final") {
                         setEditorReport(null);
                         setIsCreatingReport(false);
                       } else {
@@ -662,11 +752,9 @@ export function PatientSessionPage() {
                         setIsCreatingReport(false);
                       }
                     }}
-                    onOpenPrint={(saved) => {
-                      setSelectedPrintReportId(saved.id);
-                      router.replace(
-                        `/patients/${record.session.id}?tab=print`,
-                      );
+                    onOpenPrint={async (saved) => {
+                      await refreshData({ refetch: false });
+                      openPrintForReport(saved.id);
                     }}
                   />
                 </TabsContent>
@@ -688,15 +776,22 @@ export function PatientSessionPage() {
                 <CardContent>
                   <Select
                     value={selectedPrintReportId}
-                    onValueChange={setSelectedPrintReportId}
+                    onValueChange={(val) => {
+                      setSelectedPrintReportId(val);
+                      setSelectedPrintMode(undefined);
+                    }}
                   >
-                    {sessionReports.map((r, idx) => (
-                      <SelectItem key={r.id} value={r.id}>
-                        Report #{idx + 1} - Dr. {r.doctorName} (
-                        {r.status === "final" ? "Final" : "Draft"}) -{" "}
-                        {formatDateTime(r.updatedAt)}
-                      </SelectItem>
-                    ))}
+                    {sessionReports.map((r, idx) => {
+                      const printedCount = r.printedDocuments?.length ?? 0;
+                      return (
+                        <SelectItem key={r.id} value={r.id}>
+                          Report #{idx + 1} - Dr. {r.doctorName} (
+                          {r.status === "final" ? "Final" : "Draft"})
+                          {printedCount > 0 ? ` · ${printedCount} Printed` : ""} -{" "}
+                          {formatDateTime(r.updatedAt)}
+                        </SelectItem>
+                      );
+                    })}
                   </Select>
                 </CardContent>
               </Card>
@@ -709,6 +804,10 @@ export function PatientSessionPage() {
                   report={printReport}
                   media={media}
                   settings={settings}
+                  initialMode={selectedPrintMode}
+                  onReportUpdated={() => {
+                    void refreshData({ refetch: false });
+                  }}
                 />
               )}
             </div>

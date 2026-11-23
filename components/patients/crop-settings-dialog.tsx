@@ -16,6 +16,7 @@ import {
   CropConfig,
   CropShape,
   DEFAULT_CROP,
+  computeCropRect,
   drawCroppedFrame,
 } from "@/lib/crop-config";
 import { useLocale } from "@/hooks/use-locale";
@@ -44,23 +45,29 @@ export function CropSettingsDialog({
     handle: Handle;
     startX: number;
     startY: number;
-    startConfig: CropConfig;
+    startPx: { x: number; y: number; width: number; height: number };
     stageWidth: number;
     stageHeight: number;
   } | null>(null);
 
-  // Reset to passed config every time the dialog opens
-  useEffect(() => {
-    if (open) {
-      setConfig(initialConfig.enabled ? initialConfig : { ...initialConfig, enabled: true });
-    }
-  }, [open, initialConfig]);
-
-  // Stage dimensions reflect a 16:9 area scaled to fit
+  // Stage aspect ratio reflects live video frame (fallback 16:9)
   const aspectRatio = useMemo(() => {
-    if (!liveVideo || !liveVideo.videoWidth) return 16 / 9;
+    if (!liveVideo || !liveVideo.videoWidth || !liveVideo.videoHeight) return 16 / 9;
     return liveVideo.videoWidth / liveVideo.videoHeight;
   }, [liveVideo]);
+
+  // Sync to saved config when dialog opens without shrinking or resetting user's saved crop
+  useEffect(() => {
+    if (open) {
+      const isDefaultUnmodified =
+        !initialConfig.enabled &&
+        initialConfig.x === 0 &&
+        initialConfig.y === 0 &&
+        initialConfig.width === 1 &&
+        initialConfig.height === 1;
+      setConfig(isDefaultUnmodified ? { ...initialConfig, enabled: true } : { ...initialConfig });
+    }
+  }, [open, initialConfig]);
 
   // Live preview rendering — uses requestAnimationFrame
   useEffect(() => {
@@ -82,26 +89,18 @@ export function CropSettingsDialog({
     };
   }, [open, config, liveVideo]);
 
-  // Enforce shape constraint when shape changes
-  useEffect(() => {
-    if (config.shape === "rect") return;
-    setConfig((c) => {
-      const side = Math.min(c.width, c.height);
-      return { ...c, width: side, height: side };
-    });
-  }, [config.shape]);
-
   const handlePointerDown = useCallback(
     (e: React.PointerEvent, handle: Exclude<Handle, null>) => {
       e.preventDefault();
       e.stopPropagation();
       if (!stageRef.current) return;
       const rect = stageRef.current.getBoundingClientRect();
+      const startPx = computeCropRect(config, rect.width, rect.height);
       dragState.current = {
         handle,
         startX: e.clientX,
         startY: e.clientY,
-        startConfig: { ...config },
+        startPx,
         stageWidth: rect.width,
         stageHeight: rect.height,
       };
@@ -113,65 +112,84 @@ export function CropSettingsDialog({
   const handlePointerMove = useCallback((e: React.PointerEvent) => {
     const ds = dragState.current;
     if (!ds || !ds.handle) return;
-    const dxN = (e.clientX - ds.startX) / ds.stageWidth;
-    const dyN = (e.clientY - ds.startY) / ds.stageHeight;
+    const dx = e.clientX - ds.startX;
+    const dy = e.clientY - ds.startY;
+    const sw = ds.stageWidth;
+    const sh = ds.stageHeight;
+    const minPx = Math.max(24, Math.min(sw, sh) * 0.05);
 
     setConfig((prev) => {
-      let { x, y, width, height } = ds.startConfig;
       const isSquare = prev.shape !== "rect";
+      let { x, y, width, height } = ds.startPx;
 
       if (ds.handle === "move") {
-        x = ds.startConfig.x + dxN;
-        y = ds.startConfig.y + dyN;
-      } else if (ds.handle === "se") {
-        width = ds.startConfig.width + dxN;
-        height = ds.startConfig.height + dyN;
-        if (isSquare) {
-          const side = Math.max(dxN, dyN);
-          width = ds.startConfig.width + side;
-          height = ds.startConfig.height + side;
+        x = Math.max(0, Math.min(sw - width, x + dx));
+        y = Math.max(0, Math.min(sh - height, y + dy));
+      } else if (isSquare) {
+        // True pixel-space square resize anchored at the opposite corner
+        const anchorRight = x + width;
+        const anchorBottom = y + height;
+
+        if (ds.handle === "se") {
+          const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+          const maxSide = Math.min(sw - x, sh - y);
+          const side = Math.min(maxSide, Math.max(minPx, width + delta));
+          width = side;
+          height = side;
+        } else if (ds.handle === "ne") {
+          const delta = Math.abs(dx) >= Math.abs(dy) ? dx : -dy;
+          const maxSide = Math.min(sw - x, anchorBottom);
+          const side = Math.min(maxSide, Math.max(minPx, width + delta));
+          width = side;
+          height = side;
+          y = anchorBottom - side;
+        } else if (ds.handle === "sw") {
+          const delta = Math.abs(dx) >= Math.abs(dy) ? -dx : dy;
+          const maxSide = Math.min(anchorRight, sh - y);
+          const side = Math.min(maxSide, Math.max(minPx, width + delta));
+          width = side;
+          height = side;
+          x = anchorRight - side;
+        } else if (ds.handle === "nw") {
+          const delta = Math.abs(dx) >= Math.abs(dy) ? -dx : -dy;
+          const maxSide = Math.min(anchorRight, anchorBottom);
+          const side = Math.min(maxSide, Math.max(minPx, width + delta));
+          width = side;
+          height = side;
+          x = anchorRight - side;
+          y = anchorBottom - side;
         }
-      } else if (ds.handle === "ne") {
-        width = ds.startConfig.width + dxN;
-        height = ds.startConfig.height - dyN;
-        y = ds.startConfig.y + dyN;
-        if (isSquare) {
-          const side = Math.max(dxN, -dyN);
-          width = ds.startConfig.width + side;
-          height = ds.startConfig.height + side;
-          y = ds.startConfig.y - side;
-        }
-      } else if (ds.handle === "sw") {
-        width = ds.startConfig.width - dxN;
-        height = ds.startConfig.height + dyN;
-        x = ds.startConfig.x + dxN;
-        if (isSquare) {
-          const side = Math.max(-dxN, dyN);
-          width = ds.startConfig.width + side;
-          height = ds.startConfig.height + side;
-          x = ds.startConfig.x - side;
-        }
-      } else if (ds.handle === "nw") {
-        width = ds.startConfig.width - dxN;
-        height = ds.startConfig.height - dyN;
-        x = ds.startConfig.x + dxN;
-        y = ds.startConfig.y + dyN;
-        if (isSquare) {
-          const side = Math.max(-dxN, -dyN);
-          width = ds.startConfig.width + side;
-          height = ds.startConfig.height + side;
-          x = ds.startConfig.x - side;
-          y = ds.startConfig.y - side;
+      } else {
+        // Free rectangle resize
+        const anchorRight = x + width;
+        const anchorBottom = y + height;
+
+        if (ds.handle === "se") {
+          width = Math.min(sw - x, Math.max(minPx, width + dx));
+          height = Math.min(sh - y, Math.max(minPx, height + dy));
+        } else if (ds.handle === "ne") {
+          width = Math.min(sw - x, Math.max(minPx, width + dx));
+          height = Math.min(anchorBottom, Math.max(minPx, height - dy));
+          y = anchorBottom - height;
+        } else if (ds.handle === "sw") {
+          width = Math.min(anchorRight, Math.max(minPx, width - dx));
+          height = Math.min(sh - y, Math.max(minPx, height + dy));
+          x = anchorRight - width;
+        } else if (ds.handle === "nw") {
+          width = Math.min(anchorRight, Math.max(minPx, width - dx));
+          height = Math.min(anchorBottom, Math.max(minPx, height - dy));
+          x = anchorRight - width;
+          y = anchorBottom - height;
         }
       }
 
-      // Clamp
-      width = Math.min(1, Math.max(0.05, width));
-      height = Math.min(1, Math.max(0.05, height));
-      x = Math.max(0, Math.min(1 - width, x));
-      y = Math.max(0, Math.min(1 - height, y));
-
-      return { ...prev, x, y, width, height };
+      return {
+        ...prev,
+        x: Math.max(0, Math.min(1, x / sw)),
+        y: Math.max(0, Math.min(1, y / sh)),
+        width: Math.max(0.05, Math.min(1, width / sw)),
+        height: Math.max(0.05, Math.min(1, height / sh)),
+      };
     });
   }, []);
 
@@ -187,35 +205,41 @@ export function CropSettingsDialog({
   }, []);
 
   const setShape = (shape: CropShape) => {
-    setConfig((c) => ({ ...c, shape }));
+    setConfig((c) => {
+      if (shape === "rect") {
+        return { ...c, shape };
+      }
+      // Compute aspect-ratio-accurate centered square in normalized coords
+      const wPx = c.width * aspectRatio;
+      const hPx = c.height;
+      const sidePx = Math.min(wPx, hPx);
+      const nextW = Math.min(1, Math.max(0.05, sidePx / aspectRatio));
+      const nextH = Math.min(1, Math.max(0.05, sidePx));
+      const centerX = c.x + c.width / 2;
+      const centerY = c.y + c.height / 2;
+      const nextX = Math.max(0, Math.min(1 - nextW, centerX - nextW / 2));
+      const nextY = Math.max(0, Math.min(1 - nextH, centerY - nextH / 2));
+      return { ...c, shape, x: nextX, y: nextY, width: nextW, height: nextH };
+    });
   };
 
   const reset = () => setConfig({ ...DEFAULT_CROP, enabled: true });
 
   const sourceW = liveVideo?.videoWidth ?? 0;
   const sourceH = liveVideo?.videoHeight ?? 0;
-  const cropPxW = sourceW ? Math.round(config.width * sourceW) : 0;
-  const cropPxH = sourceH ? Math.round(config.height * sourceH) : 0;
+  const outputRect = sourceW && sourceH ? computeCropRect(config, sourceW, sourceH) : null;
+  const cropPxW = outputRect?.width ?? 0;
+  const cropPxH = outputRect?.height ?? 0;
 
-  // Visual position/size of the crop overlay (percent of stage)
-  // For square/circle, account for shape constraint based on aspectRatio.
-  const stageAspect = aspectRatio;
-  let overlayWidthPct = config.width * 100;
-  let overlayHeightPct = config.height * 100;
-  if (config.shape !== "rect") {
-    // The shape is forced to a pixel-square. To represent that visually
-    // on a non-square stage we need to mirror computeCropRect's logic.
-    const wPx = config.width * 1000;
-    const hPx = config.height * (1000 / stageAspect);
-    const sidePx = Math.min(wPx, hPx);
-    overlayWidthPct = (sidePx / 1000) * 100;
-    overlayHeightPct = (sidePx / (1000 / stageAspect)) * 100;
-  }
+  // Visual position/size of the crop overlay (percent of stage) matching computeCropRect exactly
+  const stageRefW = 1000;
+  const stageRefH = 1000 / aspectRatio;
+  const overlayRect = computeCropRect(config, stageRefW, stageRefH);
   const overlayStyle = {
-    left: `${config.x * 100}%`,
-    top: `${config.y * 100}%`,
-    width: `${overlayWidthPct}%`,
-    height: `${overlayHeightPct}%`,
+    left: `${(overlayRect.x / stageRefW) * 100}%`,
+    top: `${(overlayRect.y / stageRefH) * 100}%`,
+    width: `${(overlayRect.width / stageRefW) * 100}%`,
+    height: `${(overlayRect.height / stageRefH) * 100}%`,
   };
 
   return (
@@ -276,7 +300,7 @@ export function CropSettingsDialog({
 
             <div
               ref={stageRef}
-              className="relative w-full overflow-hidden rounded-2xl border border-card-border bg-slate-950"
+              className="relative w-full overflow-hidden rounded-2xl border border-card-border bg-slate-950 select-none touch-none"
               style={{ aspectRatio }}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
@@ -285,7 +309,7 @@ export function CropSettingsDialog({
               {liveVideo ? (
                 <CroppedVideoMirror video={liveVideo} aspectRatio={aspectRatio} />
               ) : (
-                <div className="flex h-full w-full items-center justify-center text-sm text-white/60">
+                <div className="flex h-full w-full items-center justify-center text-sm text-white/70">
                   {t.media.cropNoStream}
                 </div>
               )}
@@ -308,11 +332,11 @@ export function CropSettingsDialog({
                     key={h}
                     onPointerDown={(e) => handlePointerDown(e, h)}
                     className={cn(
-                      "absolute z-10 h-3 w-3 rounded-sm border border-white bg-primary shadow",
-                      h === "nw" && "left-[-6px] top-[-6px] cursor-nwse-resize",
-                      h === "ne" && "right-[-6px] top-[-6px] cursor-nesw-resize",
-                      h === "sw" && "left-[-6px] bottom-[-6px] cursor-nesw-resize",
-                      h === "se" && "right-[-6px] bottom-[-6px] cursor-nwse-resize",
+                      "absolute z-10 h-3.5 w-3.5 rounded-sm border-2 border-white bg-primary shadow",
+                      h === "nw" && "left-[-7px] top-[-7px] cursor-nwse-resize",
+                      h === "ne" && "right-[-7px] top-[-7px] cursor-nesw-resize",
+                      h === "sw" && "left-[-7px] bottom-[-7px] cursor-nesw-resize",
+                      h === "se" && "right-[-7px] bottom-[-7px] cursor-nwse-resize",
                     )}
                   />
                 ))}
@@ -337,28 +361,28 @@ export function CropSettingsDialog({
               </div>
             </div>
 
-            <div className="rounded-xl border border-card-border bg-muted p-3 text-xs space-y-1.5">
+            <div className="rounded-xl border border-card-border bg-muted p-3 text-xs space-y-1.5 text-foreground">
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t.media.cropSourceSize}:</span>
-                <span className="font-mono font-medium">
+                <span className="font-mono font-medium text-foreground">
                   {sourceW || "?"} × {sourceH || "?"}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t.media.cropOutputSize}:</span>
-                <span className="font-mono font-medium">
+                <span className="font-mono font-medium text-foreground">
                   {cropPxW} × {cropPxH}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t.media.cropShape}:</span>
-                <span className="font-medium capitalize">{config.shape}</span>
+                <span className="font-medium capitalize text-foreground">{config.shape}</span>
               </div>
             </div>
 
-            <div className="flex items-center justify-between rounded-xl border border-card-border p-3">
+            <div className="flex items-center justify-between rounded-xl border border-card-border bg-card p-3">
               <div className="space-y-0.5">
-                <Label className="cursor-pointer text-sm font-medium">
+                <Label className="cursor-pointer text-sm font-medium text-foreground">
                   {t.media.cropEnable}
                 </Label>
                 <p className="text-xs text-muted-foreground">{t.media.cropEnableHint}</p>
@@ -391,8 +415,6 @@ export function CropSettingsDialog({
 
 /**
  * Mirrors a live video element into a canvas inside the crop dialog.
- * We can't use the same <video> element because it is owned by the
- * parent panel — instead we draw frames into a canvas at full size.
  */
 function CroppedVideoMirror({
   video,

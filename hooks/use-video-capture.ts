@@ -10,11 +10,10 @@ import {
   serverHasMediaForSession,
   pullMediaFromServer,
   deleteLocalMediaForSession,
+  uploadMediaBlobToServer,
   type MediaContext,
 } from "@/lib/media-db";
 import { MediaFile } from "@/lib/types";
-import { fileToDataUrl } from "@/lib/utils";
-import { apiFetch } from "@/lib/api-client";
 import {
   CropConfig,
   createCroppedStream,
@@ -22,12 +21,30 @@ import {
   loadCropConfig,
 } from "@/lib/crop-config";
 import { deinterlaceCanvas } from "@/lib/deinterlace";
+import { useAppState } from "@/components/app-provider";
 
 function detectSource(label?: string): MediaFile["source"] {
   const normalized = label?.toLowerCase() ?? "";
   if (normalized.includes("hdmi") || normalized.includes("capture"))
     return "hdmi-capture";
   return "camera";
+}
+
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality?: number,
+): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Canvas failed to encode image blob."));
+      },
+      mimeType,
+      quality,
+    );
+  });
 }
 
 async function getBestStream(deviceId: string, exact: boolean): Promise<MediaStream> {
@@ -45,23 +62,25 @@ async function getBestStream(deviceId: string, exact: boolean): Promise<MediaStr
         video: {
           deviceId: deviceConstraint,
           ...res,
-          frameRate: { ideal: 60, min: 30 }
+          frameRate: { ideal: 60, min: 30 },
         },
         audio: false,
       });
     } catch (err) {
-      console.warn(`Failed to initialize stream at ${res.width.ideal}x${res.height.ideal} (exact: ${exact}):`, err);
+      console.warn(
+        `Failed to initialize stream at ${res.width.ideal}x${res.height.ideal} (exact: ${exact}):`,
+        err,
+      );
     }
   }
 
-  // Fallback to ideal 1080p
   try {
     return await navigator.mediaDevices.getUserMedia({
       video: {
         deviceId: deviceConstraint,
         width: { ideal: 1920 },
         height: { ideal: 1080 },
-        frameRate: { ideal: 60 }
+        frameRate: { ideal: 60 },
       },
       audio: false,
     });
@@ -69,7 +88,6 @@ async function getBestStream(deviceId: string, exact: boolean): Promise<MediaStr
     console.warn(`Failed to initialize fallback stream at 1080p ideal (exact: ${exact}):`, err);
   }
 
-  // Final fallback: no constraints except deviceId
   return await navigator.mediaDevices.getUserMedia({
     video: {
       deviceId: deviceConstraint,
@@ -78,7 +96,14 @@ async function getBestStream(deviceId: string, exact: boolean): Promise<MediaStr
   });
 }
 
-export function useVideoCapture(sessionId: string) {
+interface UseVideoCaptureOptions {
+  autoSaveToServer?: boolean;
+}
+
+export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOptions) {
+  const { currentUser } = useAppState();
+  const userId = currentUser?.id;
+
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDevice, setSelectedDevice] = useState("");
   const [stream, setStream] = useState<MediaStream | null>(null);
@@ -86,20 +111,91 @@ export function useVideoCapture(sessionId: string) {
   const [capturedMedia, setCapturedMedia] = useState<MediaFile[]>([]);
   const [isBusy, setIsBusy] = useState(false);
   const [serverHasData, setServerHasData] = useState(false);
+  const [autoUploadingIds, setAutoUploadingIds] = useState<string[]>([]);
   const [cropConfig, setCropConfig] = useState<CropConfig>(() =>
-    loadCropConfig(sessionId),
+    loadCropConfig(sessionId, userId),
   );
   const [mediaContext, setMediaContext] = useState<MediaContext | undefined>(
     undefined,
   );
+
   const videoRef = useRef<HTMLVideoElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordingStreamRef = useRef<{ stop: () => void } | null>(null);
 
-  // Reload crop config when sessionId changes or when crop is updated globally
+  // Latest refs to eliminate stale closures in capture/recording/upload callbacks
+  const capturedMediaRef = useRef<MediaFile[]>(capturedMedia);
+  capturedMediaRef.current = capturedMedia;
+  const mediaContextRef = useRef<MediaContext | undefined>(mediaContext);
+  mediaContextRef.current = mediaContext;
+  const autoSaveRef = useRef<boolean>(options?.autoSaveToServer ?? true);
+  autoSaveRef.current = options?.autoSaveToServer ?? true;
+  const cropConfigRef = useRef<CropConfig>(cropConfig);
+  cropConfigRef.current = cropConfig;
+  const devicesRef = useRef<MediaDeviceInfo[]>(devices);
+  devicesRef.current = devices;
+  const selectedDeviceRef = useRef<string>(selectedDevice);
+  selectedDeviceRef.current = selectedDevice;
+
+  // Background auto-upload queue with concurrency = 2
+  const uploadQueueRef = useRef<Array<{ media: MediaFile; blob: Blob }>>([]);
+  const activeUploadsRef = useRef<number>(0);
+
+  const markItemSynced = useCallback((mediaId: string, updates?: Partial<MediaFile>) => {
+    setCapturedMedia((prev) =>
+      prev.map((item) =>
+        item.id === mediaId ? { ...item, isSynced: true, ...updates } : item,
+      ),
+    );
+  }, []);
+
+  const processUploadQueue = useCallback(() => {
+    while (activeUploadsRef.current < 2 && uploadQueueRef.current.length > 0) {
+      const task = uploadQueueRef.current.shift();
+      if (!task) break;
+
+      activeUploadsRef.current += 1;
+      const { media, blob } = task;
+      setAutoUploadingIds((prev) => (prev.includes(media.id) ? prev : [...prev, media.id]));
+
+      uploadMediaBlobToServer(media, blob, mediaContextRef.current, 2)
+        .then((result) => {
+          if (result.ok) {
+            markItemSynced(media.id, {
+              isSynced: true,
+              size: result.size || blob.size || media.size,
+            });
+          } else {
+            toast.warning(
+              `"${media.label || media.filename}" saved locally — server upload failed. Click Upload to retry.`,
+            );
+          }
+        })
+        .catch(() => {
+          toast.warning(
+            `"${media.label || media.filename}" saved locally — server upload failed.`,
+          );
+        })
+        .finally(() => {
+          activeUploadsRef.current -= 1;
+          setAutoUploadingIds((prev) => prev.filter((id) => id !== media.id));
+          processUploadQueue();
+        });
+    }
+  }, [markItemSynced]);
+
+  const enqueueServerUpload = useCallback(
+    (media: MediaFile, blob: Blob) => {
+      uploadQueueRef.current.push({ media, blob });
+      processUploadQueue();
+    },
+    [processUploadQueue],
+  );
+
+  // Keep crop config synced to the current user — NEVER reset when switching patients
   useEffect(() => {
-    setCropConfig(loadCropConfig(sessionId));
+    setCropConfig(loadCropConfig(sessionId, userId));
 
     const handleCropChanged = (e: Event) => {
       const customEvent = e as CustomEvent<CropConfig>;
@@ -108,35 +204,31 @@ export function useVideoCapture(sessionId: string) {
       }
     };
 
-    window.addEventListener('endo_crop_changed', handleCropChanged);
+    window.addEventListener("endo_crop_changed", handleCropChanged);
     return () => {
-      window.removeEventListener('endo_crop_changed', handleCropChanged);
+      window.removeEventListener("endo_crop_changed", handleCropChanged);
     };
-  }, [sessionId]);
+  }, [sessionId, userId]);
 
   useEffect(() => {
     setCapturedMedia([]);
     setServerHasData(false);
   }, [sessionId]);
 
+  // Always load & merge BOTH local and server media immediately so another PC sees all files right away
   useEffect(() => {
-    // Wait until mediaContext is set before trying to read from local folder
-    // (otherwise buildSessionFolder falls back to sessionId which is the wrong folder name)
     let cancelled = false;
-    if (!mediaContext?.patientName) {
-      serverHasMediaForSession(sessionId)
-        .then((hasData) => {
-          if (!cancelled) setServerHasData(hasData);
-        })
-        .catch(() => {});
-      return () => {
-        cancelled = true;
-      };
-    }
     getMediaForSessionAsync(sessionId, mediaContext)
       .then((items) => {
         if (cancelled) return;
-        setCapturedMedia(items);
+        setCapturedMedia((prev) => {
+          // Preserve any freshly captured local-only items still uploading in memory
+          const fetchedIds = new Set(items.map((i) => i.id));
+          const inMemoryUnsynced = prev.filter(
+            (i) => i.sessionId === sessionId && !i.isSynced && !fetchedIds.has(i.id),
+          );
+          return [...inMemoryUnsynced, ...items];
+        });
         if (items.length === 0) {
           serverHasMediaForSession(sessionId)
             .then((hasData) => {
@@ -148,40 +240,56 @@ export function useVideoCapture(sessionId: string) {
         }
       })
       .catch(console.error);
+
     return () => {
       cancelled = true;
     };
   }, [sessionId, mediaContext]);
 
+  // Cleanup camera stream and any active recording on unmount
   useEffect(() => {
     return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {}
+      }
+      recordingStreamRef.current?.stop();
+      recordingStreamRef.current = null;
       stream?.getTracks().forEach((track) => track.stop());
     };
   }, [stream]);
 
   const syncMedia = useCallback(async () => {
-    const media = await getMediaForSessionAsync(sessionId, mediaContext);
-    setCapturedMedia(media);
+    const media = await getMediaForSessionAsync(sessionId, mediaContextRef.current);
+    setCapturedMedia((prev) => {
+      const fetchedIds = new Set(media.map((i) => i.id));
+      const inMemoryUnsynced = prev.filter(
+        (i) => i.sessionId === sessionId && !i.isSynced && !fetchedIds.has(i.id),
+      );
+      return [...inMemoryUnsynced, ...media];
+    });
     setServerHasData(false);
-  }, [sessionId, mediaContext]);
+  }, [sessionId]);
 
   const pullFromServer = useCallback(async () => {
     setIsBusy(true);
     try {
-      const items = await pullMediaFromServer(sessionId, mediaContext);
-      setCapturedMedia(items);
+      const serverItems = await pullMediaFromServer(sessionId, mediaContextRef.current);
+      const merged = await getMediaForSessionAsync(sessionId, mediaContextRef.current);
+      setCapturedMedia(merged.length > 0 ? merged : serverItems);
       setServerHasData(false);
-      if (items.length > 0) {
-        toast.success(`Loaded ${items.length} media item(s) from server.`);
+      if (serverItems.length > 0) {
+        toast.success(`Synced ${serverItems.length} media item(s) from server.`);
       } else {
-        toast.info("No media found on server.");
+        toast.info("No media found on server for this session.");
       }
     } catch {
       toast.error("Failed to fetch media from server.");
     } finally {
       setIsBusy(false);
     }
-  }, [sessionId, mediaContext]);
+  }, [sessionId]);
 
   const loadDevices = useCallback(async () => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices) {
@@ -197,7 +305,6 @@ export function useVideoCapture(sessionId: string) {
     }
 
     try {
-      // Request camera permission — this triggers the browser permission prompt
       const permissionStream = await navigator.mediaDevices.getUserMedia({
         video: true,
         audio: false,
@@ -256,7 +363,6 @@ export function useVideoCapture(sessionId: string) {
         try {
           newStream = await getBestStream(deviceId, true);
         } catch (exactError) {
-          // Device may have been disconnected or ID became stale — fall back to preferred device
           if (
             exactError instanceof DOMException &&
             exactError.name === "NotFoundError"
@@ -265,7 +371,6 @@ export function useVideoCapture(sessionId: string) {
               "Selected device not found. Trying an available camera...",
             );
             newStream = await getBestStream(deviceId, false);
-            // Refresh device list so the UI stays in sync
             const all = await navigator.mediaDevices.enumerateDevices();
             const videoDevices = all.filter((d) => d.kind === "videoinput");
             setDevices(videoDevices);
@@ -304,18 +409,26 @@ export function useVideoCapture(sessionId: string) {
     try {
       const videoEl = videoRef.current;
       const track = stream.getVideoTracks()[0];
-      const trackSettings = track?.getSettings();
+      const activeCrop = cropConfigRef.current;
 
-      // Determine true native stream resolution
-      const sourceW = trackSettings?.width || videoEl.videoWidth || 1920;
-      const sourceH = trackSettings?.height || videoEl.videoHeight || 1080;
+      // Try native ImageCapture.grabFrame for pristine hardware-sharp frame (works with & without crop!)
+      let grabbedBitmap: ImageBitmap | null = null;
+      if (typeof window !== "undefined" && "ImageCapture" in window && track) {
+        try {
+          const imageCapture = new (window as any).ImageCapture(track);
+          grabbedBitmap = await imageCapture.grabFrame();
+        } catch {
+          grabbedBitmap = null;
+        }
+      }
 
       const canvas = document.createElement("canvas");
-      let dataUrl = "";
+      const frameSource: HTMLVideoElement | ImageBitmap = grabbedBitmap ?? videoEl;
+      const sourceW = grabbedBitmap ? grabbedBitmap.width : videoEl.videoWidth || 1920;
+      const sourceH = grabbedBitmap ? grabbedBitmap.height : videoEl.videoHeight || 1080;
 
-      if (cropConfig.enabled) {
-        // Draw cropped (and optionally circle-masked) frame
-        drawCroppedFrame(videoEl, canvas, cropConfig, sourceW, sourceH);
+      if (activeCrop.enabled) {
+        drawCroppedFrame(frameSource, canvas, activeCrop, sourceW, sourceH);
       } else {
         canvas.width = sourceW;
         canvas.height = sourceH;
@@ -323,62 +436,60 @@ export function useVideoCapture(sessionId: string) {
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = "high";
-
-          // Try native ImageCapture.grabFrame for pristine, blur-free, motion-artifact-free hardware capture
-          let drewBitmap = false;
-          if (typeof window !== "undefined" && "ImageCapture" in window && track) {
-            try {
-              const imageCapture = new (window as any).ImageCapture(track);
-              const bitmap = await imageCapture.grabFrame();
-              ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-              drewBitmap = true;
-            } catch {
-              drewBitmap = false;
-            }
-          }
-
-          if (!drewBitmap) {
-            // High-fidelity direct video element draw
-            ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-          }
+          ctx.drawImage(frameSource, 0, 0, canvas.width, canvas.height);
         }
       }
 
-      // Reconstruct progressive frame with 4-tap Catmull-Rom cubic filter: eliminates 100% of comb lines and motion tearing
-      deinterlaceCanvas(canvas);
-      dataUrl = canvas.toDataURL("image/png");
+      if (grabbedBitmap) {
+        try {
+          grabbedBitmap.close();
+        } catch {}
+      }
 
-      const device = devices.find((item) => item.deviceId === selectedDevice);
-      const imageCount =
-        capturedMedia.filter((m) => m.type === "image").length + 1;
+      // Reconstruct progressive frame with 4-tap Catmull-Rom cubic filter
+      deinterlaceCanvas(canvas);
+
+      // Use PNG for circle crop (transparent corners) and high-quality JPEG 0.94 for rect/square/full
+      // — 5x-8x smaller files, instant encoding via async toBlob, and ultra-fast LAN upload & cross-PC display
+      const needsAlpha = activeCrop.enabled && activeCrop.shape === "circle";
+      const mimeType = needsAlpha ? "image/png" : "image/jpeg";
+      const ext = needsAlpha ? "png" : "jpg";
+      const blob = await canvasToBlob(canvas, mimeType, needsAlpha ? undefined : 0.94);
+      const objectUrl = URL.createObjectURL(blob);
+
+      const device = devicesRef.current.find((item) => item.deviceId === selectedDeviceRef.current);
+      const imageCount = capturedMediaRef.current.filter((m) => m.type === "image").length + 1;
       const id =
         typeof crypto !== "undefined" && "randomUUID" in crypto
           ? crypto.randomUUID()
           : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-      const approxBytes = Math.round((dataUrl.length * 3) / 4);
-
       const media: MediaFile = {
         id,
         sessionId,
         type: "image",
-        dataUrl,
-        filename: `image-${imageCount}.png`,
+        dataUrl: objectUrl,
+        filename: `image-${imageCount}.${ext}`,
         source: detectSource(device?.label),
         label: `Image ${imageCount}`,
         capturedAt: new Date().toISOString(),
-        size: approxBytes,
+        size: blob.size,
         isSynced: false,
       };
 
-      // IMMEDIATELY update UI state (instantaneous, 0ms wait)
+      // Instant UI update (0ms wait)
       setCapturedMedia((prev) => [media, ...prev]);
       toast.success(`Image ${imageCount} captured.`);
 
-      // Persist in background without blocking UI
-      addMediaItemAsync(media, mediaContext).catch((err) =>
+      // Save locally in background
+      addMediaItemAsync(media, mediaContextRef.current, blob).catch((err) =>
         console.warn("Background local save warning:", err),
       );
+
+      // Auto-send to server in background when enabled!
+      if (autoSaveRef.current) {
+        enqueueServerUpload(media, blob);
+      }
 
       return media;
     } catch (error) {
@@ -386,15 +497,7 @@ export function useVideoCapture(sessionId: string) {
       toast.error("Failed to capture screenshot.");
       return null;
     }
-  }, [
-    capturedMedia,
-    cropConfig,
-    devices,
-    mediaContext,
-    selectedDevice,
-    sessionId,
-    stream,
-  ]);
+  }, [enqueueServerUpload, sessionId, stream]);
 
   const startRecording = useCallback(() => {
     if (!stream || !videoRef.current) {
@@ -404,13 +507,13 @@ export function useVideoCapture(sessionId: string) {
 
     try {
       chunksRef.current = [];
+      const activeCrop = cropConfigRef.current;
 
-      // If crop is enabled, build a derived stream from a canvas pipeline
       let recordingStream: MediaStream;
-      if (cropConfig.enabled) {
+      if (activeCrop.enabled) {
         const track = stream.getVideoTracks()[0];
         const activeFps = track?.getSettings().frameRate || 30;
-        const cropped = createCroppedStream(videoRef.current, cropConfig, activeFps);
+        const cropped = createCroppedStream(videoRef.current, activeCrop, activeFps);
         recordingStream = cropped.stream;
         recordingStreamRef.current = cropped;
       } else {
@@ -418,12 +521,12 @@ export function useVideoCapture(sessionId: string) {
         recordingStreamRef.current = null;
       }
 
-      let preferredMime = 'video/webm';
-      if (typeof MediaRecorder !== 'undefined') {
+      let preferredMime = "video/webm";
+      if (typeof MediaRecorder !== "undefined") {
         const candidateMimes = [
-          'video/webm;codecs=h264',
-          'video/webm;codecs=vp9',
-          'video/webm;codecs=vp8',
+          "video/webm;codecs=h264",
+          "video/webm;codecs=vp9",
+          "video/webm;codecs=vp8",
         ];
         for (const mime of candidateMimes) {
           if (MediaRecorder.isTypeSupported(mime)) {
@@ -432,7 +535,7 @@ export function useVideoCapture(sessionId: string) {
           }
         }
       }
-      // 6 Mbps bitrate guarantees crisp 1080p medical recordings while preventing client crashes/failures
+
       const recorder = new MediaRecorder(recordingStream, {
         mimeType: preferredMime,
         videoBitsPerSecond: 6_000_000,
@@ -443,18 +546,17 @@ export function useVideoCapture(sessionId: string) {
       recorder.onstop = async () => {
         try {
           setIsBusy(true);
-          // Stop the cropped pipeline if any
           recordingStreamRef.current?.stop();
           recordingStreamRef.current = null;
 
           const blob = new Blob(chunksRef.current, { type: preferredMime });
-          chunksRef.current = []; // Free memory immediately
+          chunksRef.current = [];
           const dataUrl = URL.createObjectURL(blob);
-          const device = devices.find(
-            (item) => item.deviceId === selectedDevice,
+          const device = devicesRef.current.find(
+            (item) => item.deviceId === selectedDeviceRef.current,
           );
           const videoCount =
-            capturedMedia.filter((m) => m.type === "video").length + 1;
+            capturedMediaRef.current.filter((m) => m.type === "video").length + 1;
           const id =
             typeof crypto !== "undefined" && "randomUUID" in crypto
               ? crypto.randomUUID()
@@ -472,14 +574,22 @@ export function useVideoCapture(sessionId: string) {
             isSynced: false,
           };
 
-          // IMMEDIATELY update UI state so client device never loses the video
           setCapturedMedia((prev) => [media, ...prev]);
-          toast.success(`Video ${videoCount} saved.`);
+          toast.success(
+            autoSaveRef.current
+              ? `Video ${videoCount} saved. Uploading to server...`
+              : `Video ${videoCount} saved.`,
+          );
 
-          // Persist to local folder asynchronously in background
-          addMediaItemAsync(media, mediaContext).catch((err) =>
+          // Persist to local folder in background
+          addMediaItemAsync(media, mediaContextRef.current, blob).catch((err) =>
             console.warn("Local storage warning:", err),
           );
+
+          // Auto-send video to server when enabled!
+          if (autoSaveRef.current) {
+            enqueueServerUpload(media, blob);
+          }
         } catch (error) {
           console.error(error);
           toast.error("Failed to save recorded video.");
@@ -487,7 +597,7 @@ export function useVideoCapture(sessionId: string) {
           setIsBusy(false);
         }
       };
-      // Record in 2-second chunks to keep memory pressure low
+
       recorder.start(2000);
       mediaRecorderRef.current = recorder;
       setIsRecording(true);
@@ -496,27 +606,13 @@ export function useVideoCapture(sessionId: string) {
       console.error(error);
       toast.error("Recording is not supported on this device/browser.");
     }
-  }, [
-    capturedMedia,
-    cropConfig,
-    devices,
-    mediaContext,
-    selectedDevice,
-    sessionId,
-    stream,
-  ]);
+  }, [enqueueServerUpload, sessionId, stream]);
 
   const stopRecording = useCallback(() => {
-    mediaRecorderRef.current?.stop();
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
     setIsRecording(false);
-  }, []);
-
-  const markItemSynced = useCallback((mediaId: string, updates?: Partial<MediaFile>) => {
-    setCapturedMedia((prev) =>
-      prev.map((item) =>
-        item.id === mediaId ? { ...item, isSynced: true, ...updates } : item
-      )
-    );
   }, []);
 
   const uploadFiles = useCallback(
@@ -528,21 +624,11 @@ export function useVideoCapture(sessionId: string) {
 
       try {
         for (const file of list) {
-          const isVideo = file.type.startsWith("video") || Boolean(file.name.match(/\.(mp4|avi|mov|webm|mkv|m4v|flv|wmv)$/i));
-          const isImage = file.type.startsWith("image") || Boolean(file.name.match(/\.(png|jpe?g|webp|gif|bmp|svg)$/i));
+          const isVideo =
+            file.type.startsWith("video") ||
+            Boolean(file.name.match(/\.(mp4|avi|mov|webm|mkv|m4v|flv|wmv)$/i));
 
-          let dataUrl = "";
-          // Small images can be read to base64 for offline portability; larger files or videos use blob URL
-          if (isImage && file.size < 4 * 1024 * 1024) {
-            try {
-              dataUrl = await fileToDataUrl(file);
-            } catch {
-              dataUrl = URL.createObjectURL(file);
-            }
-          } else {
-            dataUrl = URL.createObjectURL(file);
-          }
-
+          const dataUrl = URL.createObjectURL(file);
           const id =
             typeof crypto !== "undefined" && "randomUUID" in crypto
               ? crypto.randomUUID()
@@ -562,31 +648,18 @@ export function useVideoCapture(sessionId: string) {
           };
 
           // Save to local folder if available
-          await addMediaItemAsync(media, mediaContext).catch(() => {});
+          await addMediaItemAsync(media, mediaContextRef.current, file).catch(() => {});
 
-          // If autoSaveToServer is true, send directly to main server
           if (autoSaveToServer) {
-            try {
-              const formData = new FormData();
-              formData.append("sessionId", sessionId);
-              formData.append("mediaId", id);
-              formData.append("type", media.type);
-              formData.append("filename", media.filename);
-              formData.append("source", media.source);
-              formData.append("capturedAt", media.capturedAt);
-              if (media.label) formData.append("label", media.label);
-              if (mediaContext?.patientName) formData.append("patientName", mediaContext.patientName);
-              if (mediaContext?.patientCode) formData.append("patientCode", mediaContext.patientCode);
-              if (mediaContext?.procedureType) formData.append("procedureType", mediaContext.procedureType);
-              if (mediaContext?.scheduledAt) formData.append("scheduledAt", mediaContext.scheduledAt);
-              formData.append("file", file, file.name);
-
-              const res = await apiFetch("/api/media/blob", { method: "POST", body: formData });
-              if (res.ok) {
-                media.isSynced = true;
-              }
-            } catch (err) {
-              console.warn("Failed to auto-upload to server:", err);
+            const uploaded = await uploadMediaBlobToServer(
+              media,
+              file,
+              mediaContextRef.current,
+              2,
+            );
+            if (uploaded.ok) {
+              media.isSynced = true;
+              if (uploaded.size) media.size = uploaded.size;
             }
           }
 
@@ -614,7 +687,7 @@ export function useVideoCapture(sessionId: string) {
         setIsBusy(false);
       }
     },
-    [sessionId, mediaContext],
+    [sessionId],
   );
 
   const updateMedia = useCallback(
@@ -623,7 +696,7 @@ export function useVideoCapture(sessionId: string) {
         prev.map((item) => (item.id === mediaId ? { ...item, ...updates } : item)),
       );
       try {
-        await updateMediaItemAsync(mediaId, { ...updates, sessionId }, mediaContext);
+        await updateMediaItemAsync(mediaId, { ...updates, sessionId }, mediaContextRef.current);
       } catch (error) {
         console.error(error);
         await syncMedia();
@@ -631,38 +704,38 @@ export function useVideoCapture(sessionId: string) {
         throw error;
       }
     },
-    [mediaContext, sessionId, syncMedia],
+    [sessionId, syncMedia],
   );
 
   const deleteMedia = useCallback(
     async (mediaId: string) => {
+      setCapturedMedia((prev) => prev.filter((item) => item.id !== mediaId));
       try {
-        await deleteMediaItemAsync(mediaId, sessionId, mediaContext);
-        await syncMedia();
+        await deleteMediaItemAsync(mediaId, sessionId, mediaContextRef.current);
         toast.success("Media deleted.");
       } catch (error) {
         console.error(error);
+        await syncMedia();
         toast.error("Failed to delete media item.");
       }
     },
-    [mediaContext, sessionId, syncMedia],
+    [sessionId, syncMedia],
   );
 
   const clearLocalMedia = useCallback(async () => {
     setIsBusy(true);
     try {
-      await deleteLocalMediaForSession(sessionId, mediaContext);
-      setCapturedMedia([]);
-      // Check if server still has data
-      const hasData = await serverHasMediaForSession(sessionId);
-      setServerHasData(hasData);
-      toast.success("Local media cleared.");
+      await deleteLocalMediaForSession(sessionId, mediaContextRef.current);
+      const serverItems = await getMediaForSessionAsync(sessionId, mediaContextRef.current);
+      setCapturedMedia(serverItems);
+      setServerHasData(false);
+      toast.success("Local cache cleared and re-synced with server.");
     } catch {
       toast.error("Failed to clear local media.");
     } finally {
       setIsBusy(false);
     }
-  }, [sessionId, mediaContext]);
+  }, [sessionId]);
 
   return {
     devices,
@@ -674,6 +747,7 @@ export function useVideoCapture(sessionId: string) {
     capturedMedia,
     isBusy,
     serverHasData,
+    autoUploadingIds,
     loadDevices,
     startStream,
     stopStream,

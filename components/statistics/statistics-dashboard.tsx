@@ -46,7 +46,21 @@ export function StatisticsDashboard() {
     });
   }, [fromDate, sessions, toDate]);
 
-  const filteredReports = useMemo(() => reports.filter((report) => filteredSessions.some((session) => session.id === report.sessionId)), [filteredSessions, reports]);
+  const filteredReports = useMemo(() => {
+    const sessionIds = new Set(filteredSessions.map((session) => session.id));
+    return reports.filter((report) => sessionIds.has(report.sessionId));
+  }, [filteredSessions, reports]);
+
+  const tooltipStyle = useMemo(
+    () => ({
+      backgroundColor: 'var(--popover)',
+      borderColor: 'var(--border)',
+      color: 'var(--popover-foreground)',
+      borderRadius: '0.75rem',
+      fontSize: '12px',
+    }),
+    [],
+  );
 
   const summary = useMemo(() => {
     const totalPatients = new Set(filteredSessions.map((session) => session.patientId)).size;
@@ -131,9 +145,9 @@ export function StatisticsDashboard() {
           <ChartCard title={t.statistics.proceduresPerMonth}>
             <ResponsiveContainer width="100%" height={300}>
               <BarChart data={proceduresPerMonth}>
-                <XAxis dataKey="name" />
-                <YAxis allowDecimals={false} />
-                <Tooltip />
+                <XAxis dataKey="name" tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <YAxis allowDecimals={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <Tooltip contentStyle={tooltipStyle} itemStyle={{ color: 'var(--popover-foreground)' }} />
                 <Bar dataKey="value" fill="#0F766E" radius={[8, 8, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
@@ -147,7 +161,7 @@ export function StatisticsDashboard() {
                     <Cell key={entry.name} fill={palette[index % palette.length]} />
                   ))}
                 </Pie>
-                <Tooltip />
+                <Tooltip contentStyle={tooltipStyle} itemStyle={{ color: 'var(--popover-foreground)' }} />
               </PieChart>
             </ResponsiveContainer>
           </ChartCard>
@@ -155,9 +169,9 @@ export function StatisticsDashboard() {
           <ChartCard title={t.statistics.proceduresPerDoctor}>
             <ResponsiveContainer width="100%" height={300}>
               <BarChart data={proceduresPerDoctor} layout="vertical" margin={{ left: 20 }}>
-                <XAxis type="number" allowDecimals={false} />
-                <YAxis type="category" dataKey="name" width={90} />
-                <Tooltip />
+                <XAxis type="number" allowDecimals={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <YAxis type="category" dataKey="name" width={90} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <Tooltip contentStyle={tooltipStyle} itemStyle={{ color: 'var(--popover-foreground)' }} />
                 <Bar dataKey="value" fill="#2563EB" radius={[0, 8, 8, 0]} />
               </BarChart>
             </ResponsiveContainer>
@@ -166,9 +180,9 @@ export function StatisticsDashboard() {
           <ChartCard title={t.statistics.commonDiagnoses}>
             <ResponsiveContainer width="100%" height={300}>
               <BarChart data={commonDiagnoses} layout="vertical" margin={{ left: 20 }}>
-                <XAxis type="number" allowDecimals={false} />
-                <YAxis type="category" dataKey="name" width={140} />
-                <Tooltip />
+                <XAxis type="number" allowDecimals={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <YAxis type="category" dataKey="name" width={140} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} stroke="var(--border)" />
+                <Tooltip contentStyle={tooltipStyle} itemStyle={{ color: 'var(--popover-foreground)' }} />
                 <Bar dataKey="value" fill="#CA8A04" radius={[0, 8, 8, 0]} />
               </BarChart>
             </ResponsiveContainer>

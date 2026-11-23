@@ -88,14 +88,32 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   // PATCH /api/auth/users/:id
-  app.patch('/api/auth/users/:id', async (request) => {
+  app.patch('/api/auth/users/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const updates = request.body as any;
-    if (updates.password) {
-      updates.passwordHash = await bcrypt.hash(updates.password, 10);
-      delete updates.password;
+    const body = (request.body ?? {}) as {
+      displayName?: string;
+      role?: 'secretary' | 'doctor' | 'admin';
+      active?: boolean;
+      password?: string;
+    };
+    const allowed: Record<string, unknown> = {};
+    if (typeof body.displayName === 'string' && body.displayName.trim()) {
+      allowed.displayName = body.displayName.trim();
     }
-    await User.findByIdAndUpdate(id, { $set: updates });
+    if (body.role === 'secretary' || body.role === 'doctor' || body.role === 'admin') {
+      allowed.role = body.role;
+    }
+    if (typeof body.active === 'boolean') {
+      allowed.active = body.active;
+    }
+    if (typeof body.password === 'string' && body.password.length >= 4) {
+      allowed.passwordHash = await bcrypt.hash(body.password, 10);
+    }
+    if (Object.keys(allowed).length === 0) {
+      return reply.status(400).send({ error: 'No valid fields to update.' });
+    }
+    const updated = await User.findByIdAndUpdate(id, { $set: allowed }, { new: true });
+    if (!updated) return reply.status(404).send({ error: 'User not found.' });
     return { success: true };
   });
 

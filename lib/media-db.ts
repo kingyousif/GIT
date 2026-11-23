@@ -1,5 +1,5 @@
 /**
- * Media storage — local folder for fast access + server API for persistence.
+ * Media storage — local folder for fast access + server API for cross-PC sharing & persistence.
  *
  * Media is always keyed by sessionId (the visit). Folder names include the
  * session id so changing a procedure type never mixes two visits.
@@ -23,12 +23,35 @@ export interface MediaContext {
   scheduledAt?: string;
 }
 
+// Track created Object URLs per session so we avoid unbounded memory leaks
+const sessionObjectUrls = new Map<string, Set<string>>();
+
+function registerObjectUrl(sessionId: string, url: string) {
+  let set = sessionObjectUrls.get(sessionId);
+  if (!set) {
+    set = new Set();
+    sessionObjectUrls.set(sessionId, set);
+  }
+  set.add(url);
+}
+
+export function revokeSessionObjectUrls(sessionId: string) {
+  const set = sessionObjectUrls.get(sessionId);
+  if (!set) return;
+  for (const url of set) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  }
+  sessionObjectUrls.delete(sessionId);
+}
+
 function safeName(input: string): string {
   return input.replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_').replace(/^[._]+|[._]+$/g, '').slice(0, 80) || 'untitled';
 }
 
 function buildSessionFolder(sessionId: string, context?: MediaContext): string {
-  if (!context?.patientName) return sessionId;
+  if (!context?.patientName) return safeName(sessionId);
   const name = safeName(context.patientName);
   const code = safeName(context.patientCode || 'no-code');
   const date = safeName((context.scheduledAt || '').slice(0, 10) || 'no-date');
@@ -37,7 +60,7 @@ function buildSessionFolder(sessionId: string, context?: MediaContext): string {
 }
 
 function buildLegacySessionFolder(sessionId: string, context?: MediaContext): string {
-  if (!context?.patientName) return sessionId;
+  if (!context?.patientName) return safeName(sessionId);
   const name = safeName(context.patientName);
   const code = safeName(context.patientCode || 'no-code');
   const date = safeName((context.scheduledAt || '').slice(0, 10) || 'no-date');
@@ -56,7 +79,26 @@ function getSubfolder(type: MediaFile['type']): string {
   return 'documents';
 }
 
-async function readMediaFromFolder(folder: string): Promise<MediaFile[]> {
+function getFileExtension(media: Pick<MediaFile, 'type' | 'filename'>, blobType?: string): string {
+  const mime = (blobType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/webp') return 'webp';
+  if (mime === 'image/gif') return 'gif';
+  if (mime === 'video/mp4') return 'mp4';
+  if (mime === 'video/webm') return 'webm';
+  if (mime === 'video/quicktime') return 'mov';
+  if (mime === 'text/html') return 'html';
+
+  const extMatch = media.filename?.match(/\.([a-zA-Z0-9]+)$/);
+  if (extMatch) return extMatch[1].toLowerCase();
+
+  if (media.type === 'image') return 'png';
+  if (media.type === 'video') return 'webm';
+  return 'html';
+}
+
+async function readMediaFromFolder(folder: string, sessionId: string): Promise<MediaFile[]> {
   const files = await listLocalFolder(folder);
   const metaFiles = files.filter((f) => f.endsWith('.meta.json'));
   if (metaFiles.length === 0) return [];
@@ -73,7 +115,17 @@ async function readMediaFromFolder(folder: string): Promise<MediaFile[]> {
         const localFileName = meta.dataUrl.replace('__local__/', '');
         const blobFile = await readFromLocalFolder(`${folder}/${localFileName}`);
         if (blobFile) {
-          meta.dataUrl = URL.createObjectURL(blobFile);
+          const objectUrl = URL.createObjectURL(blobFile);
+          registerObjectUrl(sessionId, objectUrl);
+          meta.dataUrl = objectUrl;
+          if (!meta.size) meta.size = blobFile.size;
+        } else {
+          // Binary file missing locally — fall back to server blob URL if synced
+          if (meta.isSynced) {
+            meta.dataUrl = `/api/media/blob?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(meta.id)}`;
+          } else {
+            continue;
+          }
         }
       }
       delete (meta as { _folder?: string })._folder;
@@ -126,7 +178,7 @@ async function findAllLocalMediaForSession(sessionId: string, context?: MediaCon
 
   for (const folder of folders) {
     try {
-      const folderItems = await readMediaFromFolder(folder);
+      const folderItems = await readMediaFromFolder(folder, sessionId);
       for (const item of folderItems) {
         if (!belongsToSession(item, sessionId)) continue;
         if (seen.has(item.id)) continue;
@@ -171,15 +223,63 @@ async function deleteLocalMediaFiles(folder: string, mediaId: string): Promise<v
   }
 }
 
-export async function getMediaForSessionAsync(sessionId: string, context?: MediaContext): Promise<MediaFile[]> {
+/**
+ * Fetch lightweight media list directly from server (streaming URLs for images/videos).
+ */
+export async function fetchServerMediaForSession(sessionId: string): Promise<MediaFile[]> {
   try {
-    const localItems = await findAllLocalMediaForSession(sessionId, context);
-    if (localItems.length > 0) return localItems;
+    const res = await apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (!Array.isArray(data)) return [];
+    return data.map((item: MediaFile) => ({
+      ...item,
+      isSynced: true,
+    }));
   } catch (err) {
-    console.warn('Failed to read from local folder:', err);
+    console.warn('Failed to fetch media from server:', err);
+    return [];
+  }
+}
+
+/**
+ * Always returns the merged view of BOTH local folder media AND server media so
+ * another PC immediately sees everything uploaded to the server, even if it has
+ * partial local files or no local folder at all.
+ */
+export async function getMediaForSessionAsync(sessionId: string, context?: MediaContext): Promise<MediaFile[]> {
+  const [localItems, serverItems] = await Promise.all([
+    findAllLocalMediaForSession(sessionId, context).catch(() => [] as MediaFile[]),
+    fetchServerMediaForSession(sessionId).catch(() => [] as MediaFile[]),
+  ]);
+
+  const merged = new Map<string, MediaFile>();
+
+  // Put server items first (source of truth for shared multi-PC media)
+  for (const sItem of serverItems) {
+    merged.set(sItem.id, { ...sItem, isSynced: true });
   }
 
-  return pullMediaFromServer(sessionId, context);
+  // Merge local items:
+  // - If also on server: keep fast local blob URL if valid, mark isSynced: true, preserve latest metadata
+  // - If local-only: keep with isSynced: false so user can upload it
+  for (const lItem of localItems) {
+    const existing = merged.get(lItem.id);
+    if (existing) {
+      merged.set(lItem.id, {
+        ...existing,
+        dataUrl: lItem.dataUrl || existing.dataUrl,
+        label: existing.label ?? lItem.label,
+        annotations: existing.annotations ?? lItem.annotations,
+        size: existing.size || lItem.size,
+        isSynced: true,
+      });
+    } else {
+      merged.set(lItem.id, lItem);
+    }
+  }
+
+  return Array.from(merged.values());
 }
 
 export async function serverHasMediaForSession(sessionId: string): Promise<boolean> {
@@ -193,33 +293,60 @@ export async function serverHasMediaForSession(sessionId: string): Promise<boole
   return false;
 }
 
+/**
+ * Explicitly pull all server media for a session, caching binary files to the local
+ * folder (if one is configured) for both data: URLs and /api/media/blob streaming URLs.
+ */
 export async function pullMediaFromServer(sessionId: string, context?: MediaContext): Promise<MediaFile[]> {
   try {
-    const res = await apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}`);
-    if (!res.ok) return [];
-    const items: MediaFile[] = await res.json();
+    const items = await fetchServerMediaForSession(sessionId);
     if (items.length === 0) return [];
 
     if (hasLocalFolder()) {
       const folder = buildSessionFolder(sessionId, context);
+      const existingFiles = new Set(await listLocalFolder(folder));
+
       for (const item of items) {
         try {
-          const sub = getSubfolder(item.type);
-          const ext = item.type === 'image' ? 'png' : item.type === 'video' ? 'webm' : 'html';
+          // Skip re-downloading if already cached locally
+          if (existingFiles.has(`${item.id}.meta.json`)) {
+            continue;
+          }
 
+          let blob: Blob | null = null;
           if (item.dataUrl && item.dataUrl.startsWith('data:')) {
             const response = await fetch(item.dataUrl);
-            const blob = await response.blob();
+            if (response.ok) blob = await response.blob();
+          } else if (item.dataUrl && (item.dataUrl.startsWith('/') || item.dataUrl.startsWith('http'))) {
+            const response = await apiFetch(item.dataUrl);
+            if (response.ok) blob = await response.blob();
+          }
+
+          if (blob) {
+            const sub = getSubfolder(item.type);
+            const ext = getFileExtension(item, blob.type);
             await writeToLocalFolder(`${folder}/${sub}/${item.id}.${ext}`, blob);
             const metaBlob = new Blob(
-              [JSON.stringify({ ...item, dataUrl: `__local__/${sub}/${item.id}.${ext}`, _folder: folder })],
+              [
+                JSON.stringify({
+                  ...item,
+                  isSynced: true,
+                  size: blob.size || item.size,
+                  dataUrl: `__local__/${sub}/${item.id}.${ext}`,
+                  _folder: folder,
+                }),
+              ],
               { type: 'application/json' },
             );
             await writeToLocalFolder(`${folder}/${item.id}.meta.json`, metaBlob);
-            item.dataUrl = URL.createObjectURL(blob);
+            if (item.type !== 'report') {
+              const objUrl = URL.createObjectURL(blob);
+              registerObjectUrl(sessionId, objUrl);
+              item.dataUrl = objUrl;
+            }
           }
         } catch (err) {
-          console.warn('Failed to save pulled item to local folder:', err);
+          console.warn('Failed to cache pulled item to local folder:', err);
         }
       }
     }
@@ -236,7 +363,7 @@ export async function deleteLocalMediaForSession(sessionId: string, context?: Me
   const folders = await getCandidateFolders(sessionId, context);
   for (const folder of folders) {
     try {
-      const items = await readMediaFromFolder(folder);
+      const items = await readMediaFromFolder(folder, sessionId);
       const hasThis = items.some((item) => belongsToSession(item, sessionId));
       const hasOther = items.some((item) => item.sessionId && item.sessionId !== sessionId);
       if (!hasThis) continue;
@@ -266,35 +393,142 @@ export async function deleteLocalMediaForSession(sessionId: string, context?: Me
   }
 }
 
-export async function addMediaItemAsync(media: MediaFile, context?: MediaContext): Promise<void> {
+export async function resolveMediaBlob(media: MediaFile, providedBlob?: Blob | null): Promise<Blob | null> {
+  if (providedBlob) return providedBlob;
+  try {
+    if (
+      media.dataUrl.startsWith('blob:') ||
+      media.dataUrl.startsWith('data:') ||
+      media.dataUrl.startsWith('http://') ||
+      media.dataUrl.startsWith('https://')
+    ) {
+      const response = await fetch(media.dataUrl);
+      if (!response.ok) return null;
+      return await response.blob();
+    }
+    if (media.dataUrl.startsWith('/')) {
+      const response = await apiFetch(media.dataUrl);
+      if (!response.ok) return null;
+      return await response.blob();
+    }
+    return new Blob([media.dataUrl], { type: 'text/plain' });
+  } catch (err) {
+    console.warn(`Failed to resolve blob for ${media.filename}:`, err);
+    return null;
+  }
+}
+
+export async function addMediaItemAsync(
+  media: MediaFile,
+  context?: MediaContext,
+  providedBlob?: Blob | null,
+): Promise<void> {
   if (!hasLocalFolder()) return;
 
   try {
-    let blob: Blob;
-    if (media.dataUrl.startsWith('blob:')) {
-      const response = await fetch(media.dataUrl);
-      blob = await response.blob();
-    } else if (media.dataUrl.startsWith('data:')) {
-      const response = await fetch(media.dataUrl);
-      blob = await response.blob();
-    } else {
-      blob = new Blob([media.dataUrl], { type: 'text/plain' });
-    }
+    const blob = await resolveMediaBlob(media, providedBlob);
+    if (!blob) return;
 
     const folder = buildSessionFolder(media.sessionId, context);
     const sub = getSubfolder(media.type);
-    const ext = media.type === 'image' ? 'png' : media.type === 'video' ? 'webm' : 'html';
+    const ext = getFileExtension(media, blob.type);
     const filePath = `${folder}/${sub}/${media.id}.${ext}`;
     await writeToLocalFolder(filePath, blob);
 
     const metaBlob = new Blob(
-      [JSON.stringify({ ...media, dataUrl: `__local__/${sub}/${media.id}.${ext}`, _folder: folder })],
+      [
+        JSON.stringify({
+          ...media,
+          size: blob.size || media.size,
+          dataUrl: `__local__/${sub}/${media.id}.${ext}`,
+          _folder: folder,
+        }),
+      ],
       { type: 'application/json' },
     );
     await writeToLocalFolder(`${folder}/${media.id}.meta.json`, metaBlob);
   } catch (err) {
     console.warn('Failed to save to local folder:', err);
   }
+}
+
+/**
+ * Mark an already-stored local media item as synced in its local `.meta.json`.
+ */
+export async function markLocalMediaSyncedAsync(
+  mediaId: string,
+  sessionId: string,
+  context?: MediaContext,
+  extra?: Partial<MediaFile>,
+): Promise<void> {
+  if (!hasLocalFolder()) return;
+  try {
+    const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? buildSessionFolder(sessionId, context);
+    const metaFile = await readFromLocalFolder(`${folder}/${mediaId}.meta.json`);
+    if (!metaFile) return;
+    const meta = JSON.parse(await metaFile.text());
+    const updated = {
+      ...meta,
+      ...(extra?.size ? { size: extra.size } : {}),
+      isSynced: true,
+    };
+    const metaBlob = new Blob([JSON.stringify(updated)], { type: 'application/json' });
+    await writeToLocalFolder(`${folder}/${mediaId}.meta.json`, metaBlob);
+  } catch {}
+}
+
+/**
+ * Upload a media blob to the main server via multipart POST /api/media/blob
+ * with automatic retry on transient failures.
+ */
+export async function uploadMediaBlobToServer(
+  media: MediaFile,
+  providedBlob?: Blob | null,
+  context?: MediaContext,
+  maxRetries = 2,
+): Promise<{ ok: boolean; size?: number; url?: string }> {
+  const blob = await resolveMediaBlob(media, providedBlob);
+  if (!blob) return { ok: false };
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const formData = new FormData();
+      formData.append('sessionId', media.sessionId);
+      formData.append('mediaId', media.id);
+      formData.append('type', media.type);
+      formData.append('filename', media.filename);
+      formData.append('source', media.source);
+      formData.append('capturedAt', media.capturedAt);
+      if (media.label) formData.append('label', media.label);
+      if (media.annotations) formData.append('annotations', media.annotations);
+      if (media.reportId) formData.append('reportId', media.reportId);
+      if (context?.patientName) formData.append('patientName', context.patientName);
+      if (context?.patientCode) formData.append('patientCode', context.patientCode);
+      if (context?.procedureType) formData.append('procedureType', context.procedureType);
+      if (context?.scheduledAt) formData.append('scheduledAt', context.scheduledAt);
+      // Append file LAST so @fastify/multipart parses all metadata fields before file stream
+      formData.append('file', blob, media.filename);
+
+      const res = await apiFetch('/api/media/blob', { method: 'POST', body: formData });
+      if (res.ok) {
+        const result = await res.json().catch(() => null);
+        const size = result?.size || blob.size || media.size;
+        void markLocalMediaSyncedAsync(media.id, media.sessionId, context, { size });
+        return { ok: true, size, url: result?.url };
+      }
+      lastError = new Error(`Upload returned HTTP ${res.status}`);
+    } catch (err) {
+      lastError = err;
+    }
+
+    if (attempt < maxRetries) {
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+
+  console.error(`Failed to upload ${media.filename} to server:`, lastError);
+  return { ok: false };
 }
 
 export async function updateMediaItemAsync(
@@ -307,12 +541,16 @@ export async function updateMediaItemAsync(
 
   if (hasLocalFolder()) {
     try {
-      const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? sessionId;
+      const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? buildSessionFolder(sessionId, context);
       const metaFile = await readFromLocalFolder(`${folder}/${mediaId}.meta.json`);
       if (metaFile) {
         const text = await metaFile.text();
         const meta = JSON.parse(text);
         const updated = { ...meta, ...updates };
+        // Keep __local__ pointer intact in meta.json
+        if (typeof meta.dataUrl === 'string' && meta.dataUrl.startsWith('__local__/')) {
+          updated.dataUrl = meta.dataUrl;
+        }
         const metaBlob = new Blob([JSON.stringify(updated)], { type: 'application/json' });
         await writeToLocalFolder(`${folder}/${mediaId}.meta.json`, metaBlob);
       }
@@ -323,11 +561,13 @@ export async function updateMediaItemAsync(
   if (updates.label !== undefined) payload.label = updates.label;
   if (updates.annotations !== undefined) payload.annotations = updates.annotations;
 
-  await apiFetch('/api/media', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId, mediaId, updates: payload }),
-  }).catch(() => {});
+  if (Object.keys(payload).length > 0) {
+    await apiFetch('/api/media', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, mediaId, updates: payload }),
+    }).catch(() => {});
+  }
 }
 
 export async function deleteMediaItemAsync(
@@ -337,21 +577,32 @@ export async function deleteMediaItemAsync(
 ): Promise<void> {
   if (!sessionId) return;
 
+  const tasks: Promise<unknown>[] = [
+    apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(mediaId)}`, {
+      method: 'DELETE',
+    }).catch(() => {}),
+  ];
+
   if (hasLocalFolder()) {
-    try {
-      const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? sessionId;
-      await deleteLocalMediaFiles(folder, mediaId);
-    } catch {}
+    tasks.push(
+      (async () => {
+        try {
+          const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? buildSessionFolder(sessionId, context);
+          await deleteLocalMediaFiles(folder, mediaId);
+        } catch {}
+      })(),
+    );
   }
 
-  apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(mediaId)}`, {
-    method: 'DELETE',
-  }).catch(() => {});
+  // AWAIT both local and server deletion so immediate refreshes never revive deleted items
+  await Promise.all(tasks);
 }
 
 export async function deleteMediaForSessionAsync(sessionId: string, context?: MediaContext): Promise<void> {
-  await deleteLocalMediaForSession(sessionId, context);
-  apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}&deleteAll=true`, { method: 'DELETE' }).catch(() => {});
+  await Promise.all([
+    deleteLocalMediaForSession(sessionId, context).catch(() => {}),
+    apiFetch(`/api/media?sessionId=${encodeURIComponent(sessionId)}&deleteAll=true`, { method: 'DELETE' }).catch(() => {}),
+  ]);
 }
 
 export async function getAllMediaAsync(): Promise<Record<string, MediaFile[]>> {
@@ -375,7 +626,7 @@ export async function importMediaAsync(media: Record<string, MediaFile[]>): Prom
 }
 
 export async function clearAllMediaAsync(): Promise<void> {
-  apiFetch('/api/media?clearAll=true', { method: 'DELETE' }).catch(() => {});
+  await apiFetch('/api/media?clearAll=true', { method: 'DELETE' }).catch(() => {});
 }
 
 export async function migrateLocalStorageMedia(): Promise<void> {}

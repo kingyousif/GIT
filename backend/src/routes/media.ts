@@ -9,14 +9,32 @@ import { Media } from '../db/models.js';
 
 // ===== Helpers =====
 
+const MEDIA_ROOT = path.resolve(config.mediaDir);
+
 function safeName(input: string): string {
   return input.replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_').replace(/^[._]+|[._]+$/g, '').slice(0, 80) || 'untitled';
+}
+
+function safeMediaId(input?: string): string {
+  if (!input) return randomUUID();
+  const cleaned = input.replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.length > 0 ? cleaned.slice(0, 128) : randomUUID();
+}
+
+function resolveSafeMediaPath(storagePath: string): string | null {
+  if (!storagePath) return null;
+  const normalized = storagePath.replace(/\\/g, path.sep).replace(/\//g, path.sep);
+  const full = path.resolve(MEDIA_ROOT, normalized);
+  if (!full.startsWith(MEDIA_ROOT + path.sep) && full !== MEDIA_ROOT) {
+    return null;
+  }
+  return full;
 }
 
 async function getSessionFolder(sessionId: string, fields?: Record<string, string>): Promise<string> {
   // Folders include sessionId so two visits never share storage even if
   // they have the same patient, date, and procedure type.
-  if (!fields?.patientName) return sessionId;
+  if (!fields?.patientName) return safeName(sessionId);
   const patientName = safeName(fields.patientName);
   const patientCode = safeName(fields.patientCode || 'no-code');
   const date = safeName((fields.scheduledAt || '').slice(0, 10) || (fields.capturedAt || '').slice(0, 10) || 'no-date');
@@ -31,14 +49,27 @@ function getSubfolder(type: string): string {
 }
 
 const EXT_MAP: Record<string, string> = {
-  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp',
-  'video/webm': 'webm', 'video/mp4': 'mp4', 'video/quicktime': 'mov',
-  'text/html': 'html', 'application/pdf': 'pdf',
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'video/webm': 'webm',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/x-matroska': 'mkv',
+  'text/html': 'html',
+  'application/pdf': 'pdf',
 };
 
 function extForMime(mime: string, filename?: string): string {
-  if (EXT_MAP[mime]) return EXT_MAP[mime];
-  if (filename) { const e = path.extname(filename).slice(1); if (e) return e; }
+  const baseMime = (mime || '').split(';')[0].trim().toLowerCase();
+  if (EXT_MAP[baseMime]) return EXT_MAP[baseMime];
+  if (filename) {
+    const e = path.extname(filename).slice(1).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (e) return e;
+  }
   return 'bin';
 }
 
@@ -59,146 +90,159 @@ function bufferToDataUrl(buffer: Buffer, mimeType: string): string {
   return `data:${mimeType};base64,${buffer.toString('base64')}`;
 }
 
+function buildBlobUrl(sessionId: string, mediaId: string): string {
+  return `/api/media/blob?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(mediaId)}`;
+}
+
 // ===== Routes =====
 
 export async function mediaRoutes(app: FastifyInstance) {
-  // GET /api/media?sessionId=xxx — list media for a session (returns full dataUrl)
-  // GET /api/media?sessionId=xxx&check=true — lightweight check (returns count only, no file data)
-  // GET /api/media?all=true — all media grouped by session
+  // GET /api/media?sessionId=xxx — list media for a session (fast streaming blob URLs!)
+  // GET /api/media?sessionId=xxx&check=true — lightweight check (returns count only)
+  // GET /api/media?all=true — all media grouped by session (for backup export)
   app.get('/api/media', async (request, reply) => {
     const { sessionId, all, check } = request.query as { sessionId?: string; all?: string; check?: string };
 
-    // Lightweight check — just return count, no file reading
     if (check === 'true' && sessionId) {
       const count = await Media.countDocuments({ sessionId });
       return { hasData: count > 0, count };
     }
 
     if (all === 'true') {
-      const allMedia = await Media.find().lean();
+      const allMedia = await Media.find().sort({ capturedAt: 1 }).lean();
       const grouped: Record<string, any[]> = {};
       for (const m of allMedia) {
         const sid = (m as any).sessionId;
         if (!grouped[sid]) grouped[sid] = [];
-        // Read file and build dataUrl
-        const filePath = path.join(config.mediaDir, (m as any).storagePath);
+        const filePath = resolveSafeMediaPath((m as any).storagePath);
         let dataUrl = '';
-        if (fs.existsSync(filePath)) {
+        if (filePath && fs.existsSync(filePath)) {
           const buffer = await fsp.readFile(filePath);
           dataUrl = bufferToDataUrl(buffer, (m as any).mimeType);
         }
-        grouped[sid].push({ ...(m as any), id: (m as any)._id.toString(), _id: undefined, dataUrl });
+        grouped[sid].push({
+          ...(m as any),
+          id: (m as any)._id.toString(),
+          _id: undefined,
+          dataUrl,
+          isSynced: true,
+        });
       }
       return grouped;
     }
 
     if (!sessionId) return reply.status(400).send([]);
 
-    const items = await Media.find({ sessionId }).lean();
-    const result = await Promise.all(items.map(async (m: any) => {
-      const filePath = path.join(config.mediaDir, m.storagePath);
-      let dataUrl = `/api/media/blob?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(m._id.toString())}`;
-      if (fs.existsSync(filePath)) {
-        // For images under 3MB, provide inline dataUrl for instant display
-        if (m.type === 'image' && (m.size || 0) < 3 * 1024 * 1024) {
+    const items = await Media.find({ sessionId }).sort({ capturedAt: 1 }).lean();
+    const result = await Promise.all(
+      items.map(async (m: any) => {
+        const mediaId = m._id.toString();
+        const filePath = resolveSafeMediaPath(m.storagePath);
+        let dataUrl = buildBlobUrl(sessionId, mediaId);
+
+        // Only inline small HTML report snapshots (< 256 KB) for instant iframe preview.
+        // Images and videos ALWAYS stream over /api/media/blob with HTTP caching & Range support
+        // so listing a session with 20-50 HD photos stays ~3 KB instead of 60+ MB!
+        if (m.type === 'report' && filePath && fs.existsSync(filePath) && (m.size || 0) < 256 * 1024) {
           try {
             const buffer = await fsp.readFile(filePath);
-            dataUrl = bufferToDataUrl(buffer, m.mimeType);
+            dataUrl = bufferToDataUrl(buffer, m.mimeType || 'text/html');
           } catch {}
         }
-      }
-      return {
-        ...m,
-        id: m._id.toString(),
-        _id: undefined,
-        dataUrl,
-        size: m.size || 0,
-        isSynced: true,
-      };
-    }));
+
+        return {
+          id: mediaId,
+          sessionId: m.sessionId,
+          type: m.type,
+          filename: m.filename,
+          capturedAt: m.capturedAt,
+          source: m.source,
+          label: m.label,
+          annotations: m.annotations,
+          reportId: m.reportId,
+          mimeType: m.mimeType,
+          size: m.size || 0,
+          dataUrl,
+          isSynced: true,
+        };
+      }),
+    );
 
     return result;
   });
 
-  // POST /api/media — save a media item (with dataUrl in body)
+  // POST /api/media — save a media item (with dataUrl in JSON body)
   app.post('/api/media', async (request, reply) => {
     const body = request.body as any;
-    if (!body.id && !body.sessionId) {
+    if (!body?.sessionId) {
       return reply.status(400).send({ error: 'sessionId required' });
     }
 
-    const sessionId = body.sessionId;
+    const sessionId = String(body.sessionId);
     const mediaType = body.type || 'image';
     const filename = body.filename || `file-${Date.now()}`;
     const dataUrl = body.dataUrl || '';
 
-    // Parse dataUrl to binary
     const parsed = dataUrlToBuffer(dataUrl);
     if (!parsed) {
       return reply.status(400).send({ error: 'Invalid or missing dataUrl' });
     }
 
-    // Build folder path
     const sessionFolder = await getSessionFolder(sessionId, body);
     const sub = getSubfolder(mediaType);
-    const targetDir = path.join(config.mediaDir, sessionFolder, sub);
+    const targetDir = path.join(MEDIA_ROOT, sessionFolder, sub);
     await fsp.mkdir(targetDir, { recursive: true });
 
-    const mediaId = body.id || new (await import('mongoose')).default.Types.ObjectId().toString();
+    const mediaId = safeMediaId(body.id);
     const storedFilename = `${mediaId}.${parsed.ext}`;
     const storagePath = path.join(sessionFolder, sub, storedFilename);
-    const absolutePath = path.join(config.mediaDir, storagePath);
+    const absolutePath = path.join(MEDIA_ROOT, storagePath);
 
-    // Write file to disk
     await fsp.writeFile(absolutePath, parsed.buffer);
 
-    // Upsert in MongoDB
-    await Media.findOneAndUpdate(
-      { _id: mediaId },
-      {
-        _id: mediaId,
-        sessionId,
-        type: mediaType,
-        filename,
-        capturedAt: body.capturedAt || new Date().toISOString(),
-        source: body.source || 'upload',
-        label: body.label,
-        annotations: body.annotations,
-        reportId: body.reportId,
-        storagePath,
-        mimeType: parsed.mimeType,
-        size: parsed.buffer.length,
-      },
-      { upsert: true, new: true },
-    ).catch(async () => {
-      // If _id format doesn't match ObjectId, use a generated one
-      await Media.create({
-        sessionId,
-        type: mediaType,
-        filename,
-        capturedAt: body.capturedAt || new Date().toISOString(),
-        source: body.source || 'upload',
-        label: body.label,
-        annotations: body.annotations,
-        reportId: body.reportId,
-        storagePath,
-        mimeType: parsed.mimeType,
-        size: parsed.buffer.length,
-      });
-    });
+    const record = {
+      _id: mediaId,
+      sessionId,
+      type: mediaType,
+      filename,
+      capturedAt: body.capturedAt || new Date().toISOString(),
+      source: body.source || 'upload',
+      label: body.label,
+      annotations: body.annotations,
+      reportId: body.reportId,
+      storagePath,
+      mimeType: parsed.mimeType,
+      size: parsed.buffer.length,
+    };
 
-    return { success: true };
+    await Media.findOneAndUpdate({ _id: mediaId }, record, { upsert: true, new: true });
+
+    return {
+      success: true,
+      mediaId,
+      size: parsed.buffer.length,
+      url: buildBlobUrl(sessionId, mediaId),
+    };
   });
 
-  // PATCH /api/media — update metadata
+  // PATCH /api/media — update metadata (label / annotations)
   app.patch('/api/media', async (request, reply) => {
-    const { sessionId, mediaId, updates } = request.body as any;
+    const { sessionId, mediaId, updates } = (request.body ?? {}) as {
+      sessionId?: string;
+      mediaId?: string;
+      updates?: Record<string, unknown>;
+    };
     if (!sessionId || !mediaId) return reply.status(400).send({ error: 'sessionId and mediaId required' });
 
-    await Media.findByIdAndUpdate(mediaId, { $set: updates }).catch(() => {
-      // Try by custom id field
-      Media.updateOne({ sessionId, _id: mediaId }, { $set: updates }).catch(() => {});
-    });
+    const allowed: Record<string, unknown> = {};
+    if (updates && typeof updates === 'object') {
+      if (updates.label !== undefined) allowed.label = String(updates.label);
+      if (updates.annotations !== undefined) allowed.annotations = String(updates.annotations);
+    }
+
+    if (Object.keys(allowed).length > 0) {
+      await Media.updateOne({ _id: mediaId, sessionId }, { $set: allowed });
+    }
 
     return { success: true };
   });
@@ -211,10 +255,16 @@ export async function mediaRoutes(app: FastifyInstance) {
 
     if (clearAll === 'true') {
       const allMedia = await Media.find().lean();
-      for (const m of allMedia) {
-        const fp = path.join(config.mediaDir, (m as any).storagePath);
-        try { await fsp.unlink(fp); } catch {}
-      }
+      await Promise.all(
+        allMedia.map(async (m: any) => {
+          const fp = resolveSafeMediaPath(m.storagePath);
+          if (fp) {
+            try {
+              await fsp.unlink(fp);
+            } catch {}
+          }
+        }),
+      );
       await Media.deleteMany({});
       return { success: true };
     }
@@ -223,10 +273,16 @@ export async function mediaRoutes(app: FastifyInstance) {
 
     if (deleteAll === 'true') {
       const items = await Media.find({ sessionId }).lean();
-      for (const m of items) {
-        const fp = path.join(config.mediaDir, (m as any).storagePath);
-        try { await fsp.unlink(fp); } catch {}
-      }
+      await Promise.all(
+        items.map(async (m: any) => {
+          const fp = resolveSafeMediaPath(m.storagePath);
+          if (fp) {
+            try {
+              await fsp.unlink(fp);
+            } catch {}
+          }
+        }),
+      );
       await Media.deleteMany({ sessionId });
       return { success: true };
     }
@@ -234,8 +290,12 @@ export async function mediaRoutes(app: FastifyInstance) {
     if (mediaId) {
       const item = await Media.findById(mediaId).lean().catch(() => null);
       if (item) {
-        const fp = path.join(config.mediaDir, (item as any).storagePath);
-        try { await fsp.unlink(fp); } catch {}
+        const fp = resolveSafeMediaPath((item as any).storagePath);
+        if (fp) {
+          try {
+            await fsp.unlink(fp);
+          } catch {}
+        }
         await Media.findByIdAndDelete(mediaId);
       }
       return { success: true };
@@ -252,37 +312,44 @@ export async function mediaRoutes(app: FastifyInstance) {
     const fields: Record<string, string> = {};
     for (const [key, field] of Object.entries(data.fields)) {
       if (field && typeof field === 'object' && 'value' in field) {
-        fields[key] = (field as any).value;
+        fields[key] = String((field as any).value ?? '');
       }
     }
 
     const sessionId = fields.sessionId || (request.query as any)?.sessionId;
-    const mediaId = fields.mediaId || (request.query as any)?.mediaId || randomUUID();
-    if (!sessionId) return reply.status(400).send({ error: 'sessionId required' });
+    const mediaId = safeMediaId(fields.mediaId || (request.query as any)?.mediaId);
+    if (!sessionId) {
+      data.file.resume();
+      return reply.status(400).send({ error: 'sessionId required' });
+    }
 
     const mimeType = data.mimetype || 'application/octet-stream';
-    const ext = extForMime(mimeType, data.filename);
+    const ext = extForMime(mimeType, fields.filename || data.filename);
     const sessionFolder = await getSessionFolder(sessionId, fields);
-    const mediaType = (fields.type || (mimeType.startsWith('video') ? 'video' : mimeType.startsWith('image') ? 'image' : 'report')) as 'image' | 'video' | 'report';
+    const mediaType = (fields.type ||
+      (mimeType.startsWith('video') ? 'video' : mimeType.startsWith('image') ? 'image' : 'report')) as
+      | 'image'
+      | 'video'
+      | 'report';
     const sub = getSubfolder(mediaType);
-    const targetDir = path.join(config.mediaDir, sessionFolder, sub);
+    const targetDir = path.join(MEDIA_ROOT, sessionFolder, sub);
     await fsp.mkdir(targetDir, { recursive: true });
 
     const storedFilename = `${mediaId}.${ext}`;
     const storagePath = path.join(sessionFolder, sub, storedFilename);
-    const absolutePath = path.join(config.mediaDir, storagePath);
+    const absolutePath = path.join(MEDIA_ROOT, storagePath);
 
     const writeStream = fs.createWriteStream(absolutePath);
     await pipeline(data.file, writeStream);
-    const stat = fs.statSync(absolutePath);
+    const stat = await fsp.stat(absolutePath);
 
     const filename = fields.filename || data.filename || storedFilename;
     const capturedAt = fields.capturedAt || new Date().toISOString();
     const source = (fields.source || 'upload') as any;
     const label = fields.label || undefined;
     const annotations = fields.annotations || undefined;
+    const reportId = fields.reportId || undefined;
 
-    // Save metadata to MongoDB
     await Media.findOneAndUpdate(
       { _id: mediaId },
       {
@@ -294,6 +361,7 @@ export async function mediaRoutes(app: FastifyInstance) {
         source,
         label,
         annotations,
+        reportId,
         storagePath,
         mimeType,
         size: stat.size,
@@ -301,7 +369,7 @@ export async function mediaRoutes(app: FastifyInstance) {
       { upsert: true, new: true },
     );
 
-    const blobUrl = `/api/media/blob?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(mediaId)}`;
+    const blobUrl = buildBlobUrl(sessionId, mediaId);
 
     return {
       success: true,
@@ -318,38 +386,62 @@ export async function mediaRoutes(app: FastifyInstance) {
         source,
         label,
         annotations,
+        reportId,
         size: stat.size,
         dataUrl: blobUrl,
         isSynced: true,
-      }
+      },
     };
   });
 
-  // GET /api/media/blob?sessionId=xxx&mediaId=yyy — serve file with Range support
+  // GET /api/media/blob?sessionId=xxx&mediaId=yyy — serve file with Range support & caching
   app.get('/api/media/blob', async (request, reply) => {
     const { sessionId, mediaId } = request.query as { sessionId?: string; mediaId?: string };
-    if (!sessionId || !mediaId) return reply.status(400).send('Missing params');
+    if (!mediaId) return reply.status(400).send('Missing mediaId');
 
     const item = await Media.findById(mediaId).lean().catch(() => null);
     if (!item) return reply.status(404).send('Not found');
+    if (sessionId && (item as any).sessionId && (item as any).sessionId !== sessionId) {
+      return reply.status(404).send('Not found');
+    }
 
-    const filePath = path.join(config.mediaDir, (item as any).storagePath);
-    if (!fs.existsSync(filePath)) return reply.status(404).send('File not found');
+    const filePath = resolveSafeMediaPath((item as any).storagePath);
+    if (!filePath) return reply.status(404).send('Invalid file path');
 
-    const stat = fs.statSync(filePath);
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(filePath);
+    } catch {
+      return reply.status(404).send('File not found');
+    }
+
     const mimeType = (item as any).mimeType || 'application/octet-stream';
     const range = request.headers.range;
 
     reply.header('Accept-Ranges', 'bytes');
     reply.header('Cache-Control', 'public, max-age=31536000, immutable');
 
-    // Support HTTP Range requests for video streaming / scrub
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match) {
+        reply.header('Content-Range', `bytes */${stat.size}`);
+        return reply.status(416).send('Invalid range');
+      }
 
-      if (start >= stat.size || end >= stat.size) {
+      let start: number;
+      let end: number;
+
+      if (match[1] === '' && match[2] !== '') {
+        // Suffix range: bytes=-500
+        const suffix = parseInt(match[2], 10);
+        start = Math.max(0, stat.size - suffix);
+        end = stat.size - 1;
+      } else {
+        start = parseInt(match[1], 10);
+        end = match[2] ? Math.min(parseInt(match[2], 10), stat.size - 1) : stat.size - 1;
+      }
+
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= stat.size) {
         reply.header('Content-Range', `bytes */${stat.size}`);
         return reply.status(416).send('Requested range not satisfiable');
       }

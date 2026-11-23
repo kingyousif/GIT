@@ -7,6 +7,7 @@ import {
   Camera,
   CheckCircle2,
   Cloud,
+  CloudDownload,
   CloudUpload,
   Columns2,
   Crop,
@@ -57,13 +58,17 @@ import { MediaLabelEditor } from "@/components/patients/media-label-editor";
 import { MediaFile } from "@/lib/types";
 import { cn, formatDateTime } from "@/lib/utils";
 import { convertWebmToMp4 } from "@/lib/convert-video";
-import { saveCropConfig, type CropConfig } from "@/lib/crop-config";
+import { saveCropConfig, computeCropRect, type CropConfig } from "@/lib/crop-config";
+import { useAppState } from "@/components/app-provider";
+import { apiFetch } from "@/lib/api-client";
 import { useLocale } from "@/hooks/use-locale";
 import {
   useUploadToServer,
   formatBytes,
   formatSpeed,
 } from "@/hooks/use-upload-to-server";
+
+const AUTO_SAVE_STORAGE_KEY = "app_auto_save_server";
 
 export function MediaCapturePanel({
   sessionId,
@@ -72,6 +77,7 @@ export function MediaCapturePanel({
   procedureType,
   scheduledAt,
   onMediaChanged,
+  onMediaListChange,
   onOpenPrint,
 }: {
   sessionId: string;
@@ -80,22 +86,32 @@ export function MediaCapturePanel({
   procedureType?: string;
   scheduledAt?: string;
   onMediaChanged?: () => void;
+  onMediaListChange?: (items: MediaFile[]) => void;
   onOpenPrint?: () => void;
 }) {
   const { t, dir } = useLocale();
+  const { currentUser } = useAppState();
   const [layout, setLayout] = useState<"split" | "stacked">("split");
   const [splitPercent, setSplitPercent] = useState(55);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const isDragging = useRef(false);
+  const [autoSaveToServer, setAutoSaveToServer] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    const saved = window.localStorage.getItem(AUTO_SAVE_STORAGE_KEY);
+    return saved === null ? true : saved === "true";
+  });
+
   const {
     devices,
     selectedDevice,
     setSelectedDevice,
+    stream,
     videoRef,
     isRecording,
     capturedMedia,
     isBusy,
     serverHasData,
+    autoUploadingIds,
     loadDevices,
     startStream,
     stopStream,
@@ -111,7 +127,17 @@ export function MediaCapturePanel({
     cropConfig,
     setCropConfig,
     setMediaContext,
-  } = useVideoCapture(sessionId);
+  } = useVideoCapture(sessionId, { autoSaveToServer });
+
+  // Re-attach live stream to videoRef when toggling split/stacked layout
+  useEffect(() => {
+    if (videoRef.current && stream) {
+      if (videoRef.current.srcObject !== stream) {
+        videoRef.current.srcObject = stream;
+        void videoRef.current.play().catch(() => undefined);
+      }
+    }
+  }, [layout, stream, videoRef]);
 
   // Set media context so local folder uses the same organized structure as the backend
   useEffect(() => {
@@ -122,17 +148,56 @@ export function MediaCapturePanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [previewMedia, setPreviewMedia] = useState<MediaFile | null>(null);
   const [reportPreview, setReportPreview] = useState<MediaFile | null>(null);
+  const [reportPreviewHtml, setReportPreviewHtml] = useState<string>("");
   const [deleteTarget, setDeleteTarget] = useState<MediaFile | null>(null);
   const [draftLabel, setDraftLabel] = useState("");
   const [draftAnnotations, setDraftAnnotations] = useState("");
   const [isDragOver, setIsDragOver] = useState(false);
-  const [autoSaveToServer, setAutoSaveToServer] = useState(true);
   const [sortBy, setSortBy] = useState<"type" | "date" | "name">("type");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [videoFit, setVideoFit] = useState<"contain" | "cover" | "fill">(
     "contain",
   );
   const [cropDialogOpen, setCropDialogOpen] = useState(false);
+
+  const allUploadingIds = useMemo(
+    () => new Set([...uploadingIds, ...autoUploadingIds]),
+    [uploadingIds, autoUploadingIds],
+  );
+  const unsyncedCount = useMemo(
+    () => capturedMedia.filter((m) => !m.isSynced).length,
+    [capturedMedia],
+  );
+
+  // Load report preview HTML cleanly whether stored as data: URL or streaming /api/media/blob URL
+  useEffect(() => {
+    let cancelled = false;
+    if (!reportPreview) {
+      setReportPreviewHtml("");
+      return;
+    }
+    if (reportPreview.dataUrl.startsWith("data:text/html;charset=utf-8,")) {
+      setReportPreviewHtml(
+        decodeURIComponent(
+          reportPreview.dataUrl.replace(/^data:text\/html;charset=utf-8,/, ""),
+        ),
+      );
+    } else if (reportPreview.dataUrl.startsWith("/") || reportPreview.dataUrl.startsWith("http")) {
+      apiFetch(reportPreview.dataUrl)
+        .then((res) => (res.ok ? res.text() : ""))
+        .then((html) => {
+          if (!cancelled) setReportPreviewHtml(html);
+        })
+        .catch(() => {
+          if (!cancelled) setReportPreviewHtml("");
+        });
+    } else {
+      setReportPreviewHtml(reportPreview.dataUrl);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [reportPreview]);
 
   const handleFileInputChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -193,14 +258,14 @@ export function MediaCapturePanel({
   const handleSaveCrop = useCallback(
     (config: CropConfig) => {
       setCropConfig(config);
-      saveCropConfig(sessionId, config);
+      saveCropConfig(sessionId, config, currentUser?.id);
       toast.success(
         config.enabled
-          ? "Crop settings saved and automatically applied to all procedures."
-          : "Crop disabled for all procedures.",
+          ? "Crop settings saved for your account and applied automatically to all captures."
+          : "Crop disabled for your account.",
       );
     },
-    [sessionId, setCropConfig],
+    [sessionId, setCropConfig, currentUser?.id],
   );
 
   const sortedMedia = useMemo(() => {
@@ -230,14 +295,17 @@ export function MediaCapturePanel({
   }, [loadDevices]);
 
   const onMediaChangedRef = useRef(onMediaChanged);
+  const onMediaListChangeRef = useRef(onMediaListChange);
   useEffect(() => {
     onMediaChangedRef.current = onMediaChanged;
+    onMediaListChangeRef.current = onMediaListChange;
   });
 
   const prevMediaRef = useRef(capturedMedia);
   useEffect(() => {
     if (prevMediaRef.current !== capturedMedia) {
       prevMediaRef.current = capturedMedia;
+      onMediaListChangeRef.current?.(capturedMedia);
       onMediaChangedRef.current?.();
     }
   }, [capturedMedia]);
@@ -381,7 +449,10 @@ export function MediaCapturePanel({
   // Keyboard shortcuts: A = screenshot, B = start recording, C = stop recording
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't trigger when typing in inputs/textareas/editors/selects
+      // Ignore modified key combos (Ctrl+A, Ctrl+C, Cmd+C, etc.) or open dialogs
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (previewMedia || reportPreview || cropDialogOpen || deleteTarget) return;
+
       const target = e.target as HTMLElement;
       const tag = target?.tagName;
       if (
@@ -396,7 +467,7 @@ export function MediaCapturePanel({
       switch (e.key.toLowerCase()) {
         case "a":
           e.preventDefault();
-          handleCaptureScreenshot();
+          void handleCaptureScreenshot();
           break;
         case "b":
           e.preventDefault();
@@ -410,7 +481,15 @@ export function MediaCapturePanel({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleCaptureScreenshot, startRecording, stopRecording]);
+  }, [
+    handleCaptureScreenshot,
+    startRecording,
+    stopRecording,
+    previewMedia,
+    reportPreview,
+    cropDialogOpen,
+    deleteTarget,
+  ]);
 
   return (
     <div
@@ -496,21 +575,42 @@ export function MediaCapturePanel({
             onClick={() => {
               const next = !autoSaveToServer;
               setAutoSaveToServer(next);
+              try {
+                window.localStorage.setItem(AUTO_SAVE_STORAGE_KEY, String(next));
+              } catch {}
               toast.info(next ? "Auto-save to server enabled" : "Auto-save to server disabled");
             }}
             className={cn(
               "h-8 gap-1.5 text-xs transition-colors",
-              autoSaveToServer && "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15"
+              autoSaveToServer && "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15"
             )}
-            title="When active, newly added media or captures are immediately saved to the main server."
+            title="When active, newly captured screenshots, recorded videos, and uploaded files are automatically saved to the main server."
           >
-            <Cloud className={cn("h-3.5 w-3.5", autoSaveToServer ? "text-emerald-500" : "text-muted-foreground")} />
+            <Cloud className={cn("h-3.5 w-3.5", autoSaveToServer ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")} />
             <span>Auto-Save to Server: <strong>{autoSaveToServer ? "ON" : "OFF"}</strong></span>
           </Button>
+
+          {autoUploadingIds.length > 0 && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              Syncing {autoUploadingIds.length} to server...
+            </span>
+          )}
         </div>
 
-        {/* Add Media Action Button */}
+        {/* Add Media & Sync Action Buttons */}
         <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 text-xs font-medium"
+            onClick={() => pullFromServer()}
+            disabled={isBusy}
+            title="Fetch latest images, videos, and reports from the main server"
+          >
+            <CloudDownload className="h-3.5 w-3.5 text-primary" />
+            <span>Fetch from Server</span>
+          </Button>
           <Button
             variant="default"
             size="sm"
@@ -595,6 +695,9 @@ export function MediaCapturePanel({
                     muted
                     playsInline
                   />
+                  {cropConfig.enabled && (
+                    <LiveCropGuideOverlay cropConfig={cropConfig} videoEl={videoRef.current} />
+                  )}
                 </div>
               </div>
 
@@ -687,15 +790,22 @@ export function MediaCapturePanel({
                     variant="outline"
                     size="sm"
                     onClick={handleUploadAll}
-                    disabled={progress.isUploading || capturedMedia.length === 0}
+                    disabled={progress.isUploading || unsyncedCount === 0}
                     className="gap-1 text-xs h-8"
+                    title={unsyncedCount === 0 ? "All items are synced with server" : `Upload ${unsyncedCount} unsynced item(s)`}
                   >
                     {progress.isUploading ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
                     ) : (
                       <CloudUpload className="h-3.5 w-3.5 text-primary" />
                     )}
-                    <span>{progress.isUploading ? t.media.uploading : t.media.uploadToServer}</span>
+                    <span>
+                      {progress.isUploading
+                        ? t.media.uploading
+                        : unsyncedCount > 0
+                          ? `${t.media.uploadToServer} (${unsyncedCount})`
+                          : "Synced"}
+                    </span>
                   </Button>
                   <Button
                     variant="ghost"
@@ -824,6 +934,10 @@ export function MediaCapturePanel({
                               <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-[9px] font-medium bg-emerald-700/90 text-white shadow-xs" title="Saved on main server">
                                 <CheckCircle2 className="h-2.5 w-2.5" /> Server
                               </span>
+                            ) : allUploadingIds.has(item.id) ? (
+                              <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-[9px] font-medium bg-blue-600/90 text-white shadow-xs" title="Uploading to server...">
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" /> Saving
+                              </span>
                             ) : (
                               <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-[9px] font-medium bg-amber-600/90 text-white shadow-xs" title="Local only">
                                 <HardDrive className="h-2.5 w-2.5" /> Local
@@ -863,10 +977,10 @@ export function MediaCapturePanel({
                               size="icon"
                               className="h-6 w-6 text-primary hover:bg-primary/10"
                               onClick={() => handleUploadSingle(item)}
-                              disabled={uploadingIds.includes(item.id)}
+                              disabled={allUploadingIds.has(item.id)}
                               title="Save to main server"
                             >
-                              {uploadingIds.includes(item.id) ? (
+                              {allUploadingIds.has(item.id) ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <CloudUpload className="h-3.5 w-3.5" />
@@ -978,7 +1092,7 @@ export function MediaCapturePanel({
                   </button>
                 </div>
                 <div
-                  className="overflow-hidden rounded-2xl border border-white/10 bg-slate-900 dark:bg-black/60 resize min-h-[150px] min-w-[200px] max-h-full max-w-full"
+                  className="relative overflow-hidden rounded-2xl border border-white/10 bg-slate-900 dark:bg-black/60 resize min-h-[150px] min-w-[200px] max-h-full max-w-full"
                   style={{ height: "360px", width: "100%" }}
                 >
                   <video
@@ -995,6 +1109,9 @@ export function MediaCapturePanel({
                     muted
                     playsInline
                   />
+                  {cropConfig.enabled && (
+                    <LiveCropGuideOverlay cropConfig={cropConfig} videoEl={videoRef.current} />
+                  )}
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2">
                   <Button onClick={() => handleCaptureScreenshot()} disabled={isBusy}>
@@ -1090,7 +1207,7 @@ export function MediaCapturePanel({
                   variant="outline"
                   size="sm"
                   onClick={handleUploadAll}
-                  disabled={progress.isUploading || capturedMedia.length === 0}
+                  disabled={progress.isUploading || unsyncedCount === 0}
                   className="gap-1.5 text-xs h-8"
                 >
                   {progress.isUploading ? (
@@ -1098,7 +1215,13 @@ export function MediaCapturePanel({
                   ) : (
                     <CloudUpload className="h-3.5 w-3.5 text-primary" />
                   )}
-                  <span>{progress.isUploading ? t.media.uploading : t.media.uploadToServer}</span>
+                  <span>
+                    {progress.isUploading
+                      ? t.media.uploading
+                      : unsyncedCount > 0
+                        ? `${t.media.uploadToServer} (${unsyncedCount})`
+                        : "Synced"}
+                  </span>
                 </Button>
                 <Button
                   variant="ghost"
@@ -1284,6 +1407,10 @@ export function MediaCapturePanel({
                                 <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-emerald-700/90 text-white shadow-xs" title="Saved on main server">
                                   <CheckCircle2 className="h-3 w-3" /> Server
                                 </span>
+                              ) : allUploadingIds.has(item.id) ? (
+                                <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-blue-600/90 text-white shadow-xs" title="Uploading to server...">
+                                  <Loader2 className="h-3 w-3 animate-spin" /> Saving
+                                </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-600/90 text-white shadow-xs" title="Local only">
                                   <HardDrive className="h-3 w-3" /> Local
@@ -1320,11 +1447,11 @@ export function MediaCapturePanel({
                                   variant="ghost"
                                   size="icon"
                                   onClick={() => handleUploadSingle(item)}
-                                  disabled={uploadingIds.includes(item.id)}
+                                  disabled={allUploadingIds.has(item.id)}
                                   title="Save to main server"
                                   className="text-primary hover:bg-primary/10"
                                 >
-                                  {uploadingIds.includes(item.id) ? (
+                                  {allUploadingIds.has(item.id) ? (
                                     <Loader2 className="h-4 w-4 animate-spin" />
                                   ) : (
                                     <CloudUpload className="h-4 w-4" />
@@ -1563,7 +1690,7 @@ export function MediaCapturePanel({
                     .signature-label { font-size: 9.5px; color: #64748b; font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; }
                     .footer-text { font-size: 9px; color: #64748b; text-align: right; max-width: 60%; word-break: break-word; }
                     .print-footer { margin-top: 20px; padding-top: 12px; border-top: 1px solid #e2e8f0; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
-                  </style></head><body>${decodeURIComponent(reportPreview.dataUrl.replace(/^data:text\/html;charset=utf-8,/, ""))}</body></html>`}
+                  </style></head><body>${reportPreviewHtml}</body></html>`}
                   className="h-[60vh] w-full rounded-md border border-card-border bg-white"
                   title="Report preview"
                 />
@@ -1663,6 +1790,43 @@ export function MediaCapturePanel({
         initialConfig={cropConfig}
         onSave={handleSaveCrop}
       />
+    </div>
+  );
+}
+
+function LiveCropGuideOverlay({
+  cropConfig,
+  videoEl,
+}: {
+  cropConfig: CropConfig;
+  videoEl: HTMLVideoElement | null;
+}) {
+  const aspect =
+    videoEl && videoEl.videoWidth && videoEl.videoHeight
+      ? videoEl.videoWidth / videoEl.videoHeight
+      : 16 / 9;
+  const refW = 1000;
+  const refH = 1000 / aspect;
+  const rect = computeCropRect(cropConfig, refW, refH);
+
+  return (
+    <div className="pointer-events-none absolute inset-0 overflow-hidden">
+      <div
+        className={cn(
+          "absolute border-2 border-dashed border-emerald-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]",
+          cropConfig.shape === "circle" ? "rounded-full" : "rounded-sm",
+        )}
+        style={{
+          left: `${(rect.x / refW) * 100}%`,
+          top: `${(rect.y / refH) * 100}%`,
+          width: `${(rect.width / refW) * 100}%`,
+          height: `${(rect.height / refH) * 100}%`,
+        }}
+      >
+        <span className="absolute left-1.5 top-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-white shadow">
+          Crop active ({cropConfig.shape})
+        </span>
+      </div>
     </div>
   );
 }

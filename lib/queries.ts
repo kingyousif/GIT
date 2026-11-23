@@ -1,6 +1,14 @@
 import { isSameMonth, parseISO } from 'date-fns';
 import { STORAGE_KEYS, DEFAULT_SETTINGS, DEFAULT_TEMPLATES } from '@/lib/constants';
-import { clearEndoStorage, getMediaStorageKey, getStorage, getStorageAsync, removeStorage, setStorage, setStorageCache } from '@/lib/storage';
+import {
+  clearEndoStorage,
+  getMediaStorageKey,
+  getStorage,
+  getStorageAsync,
+  removeStorage,
+  setStorage,
+  setStorageCache,
+} from '@/lib/storage';
 import { apiFetch } from '@/lib/api-client';
 import {
   addMediaItemAsync,
@@ -18,6 +26,8 @@ import {
   Patient,
   PatientRegistrationFormValues,
   PatientSessionJoined,
+  PrintMode,
+  PrintedDocumentRecord,
   ProcedureSession,
   Report,
   ReportTemplate,
@@ -35,18 +45,28 @@ export function getPatients() {
   return getStorage<Patient[]>(STORAGE_KEYS.patients) ?? [];
 }
 
+export function getReports() {
+  return getStorage<Report[]>(STORAGE_KEYS.reports) ?? [];
+}
+
+function buildReportsBySessionMap(): Map<string, Report[]> {
+  const map = new Map<string, Report[]>();
+  for (const report of getReports()) {
+    const list = map.get(report.sessionId);
+    if (list) list.push(report);
+    else map.set(report.sessionId, [report]);
+  }
+  return map;
+}
+
 export function getSessions() {
   const sessions = getStorage<ProcedureSession[]>(STORAGE_KEYS.sessions) ?? [];
-  const reports = getReports();
+  const reportsBySession = buildReportsBySessionMap();
   return sessions.map((session) => ({
     ...session,
     mediaFiles: session.mediaFiles ?? [],
-    report: reports.find((report) => report.sessionId === session.id),
+    report: reportsBySession.get(session.id)?.[0],
   }));
-}
-
-export function getReports() {
-  return getStorage<Report[]>(STORAGE_KEYS.reports) ?? [];
 }
 
 export function getTemplates() {
@@ -56,7 +76,6 @@ export function getTemplates() {
 export function getSettings() {
   const stored = getStorage<AppSettings>(STORAGE_KEYS.settings);
   if (!stored) return DEFAULT_SETTINGS;
-  // Backfill procedures if missing (for existing data created before procedures became dynamic)
   if (!stored.procedures || stored.procedures.length === 0) {
     return { ...stored, procedures: DEFAULT_SETTINGS.procedures };
   }
@@ -68,12 +87,11 @@ export function getRole() {
 }
 
 export function getMediaForSession(sessionId: string): MediaFile[] {
-  // Media is loaded async via getMediaForSessionAsync(). This returns empty.
   return getStorage<MediaFile[]>(getMediaStorageKey(sessionId)) ?? [];
 }
 
 export function setRole(role: Role) {
-  setStorage(STORAGE_KEYS.role, role);
+  return setStorage(STORAGE_KEYS.role, role);
 }
 
 export function generatePatientCode() {
@@ -151,7 +169,13 @@ export async function createPatientWithSession(values: PatientRegistrationFormVa
 /**
  * Create a new procedure session for an existing patient (returning patient).
  */
-export async function createSessionForExistingPatient(patientId: string, values: Omit<PatientRegistrationFormValues, 'patientCode' | 'fullName' | 'age' | 'dateOfBirth' | 'gender' | 'phone' | 'address' | 'referredBy'>) {
+export async function createSessionForExistingPatient(
+  patientId: string,
+  values: Omit<
+    PatientRegistrationFormValues,
+    'patientCode' | 'fullName' | 'age' | 'dateOfBirth' | 'gender' | 'phone' | 'address' | 'referredBy'
+  >,
+) {
   const patient = getPatientById(patientId);
   if (!patient) throw new Error('Patient not found.');
 
@@ -176,14 +200,15 @@ export async function createSessionForExistingPatient(patientId: string, values:
 }
 
 export function getPatientByCode(code: string): Patient | null {
-  return getPatients().find((p) => p.patientCode.toLowerCase() === code.toLowerCase()) ?? null;
+  const target = code.toLowerCase();
+  return getPatients().find((p) => p.patientCode.toLowerCase() === target) ?? null;
 }
 
 function stripSessionRuntimeFields(session: ProcedureSession): ProcedureSession {
   return {
     ...session,
-    mediaFiles: session.mediaFiles ?? [],
-    report: session.report,
+    mediaFiles: [],
+    report: undefined,
   };
 }
 
@@ -203,22 +228,28 @@ export async function updatePatient(patientId: string, updates: Partial<Patient>
 }
 
 export async function updateSession(sessionId: string, updates: Partial<ProcedureSession>) {
-  const next = getSessions().map((session) =>
-    session.id === sessionId ? { ...session, ...updates, mediaFiles: updates.mediaFiles ?? session.mediaFiles } : stripSessionRuntimeFields(session),
+  const rawSessions = getStorage<ProcedureSession[]>(STORAGE_KEYS.sessions) ?? [];
+  const next = rawSessions.map((session) =>
+    session.id === sessionId ? { ...session, ...updates } : session,
   );
   const stored = next.map(stripSessionRuntimeFields);
-  const current = stored.find((session) => session.id === sessionId);
+
+  // Send only the changed fields to PATCH so we never overwrite unrelated concurrent edits
+  const patchPayload: Record<string, unknown> = { ...updates };
+  delete patchPayload.mediaFiles;
+  delete patchPayload.report;
+
   const patched = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(current ?? updates),
+    body: JSON.stringify(patchPayload),
   });
   if (patched.ok) {
     setStorageCache(STORAGE_KEYS.sessions, stored);
   } else {
     await setStorage(STORAGE_KEYS.sessions, stored);
   }
-  return next.find((session) => session.id === sessionId) ?? null;
+  return getSessionById(sessionId);
 }
 
 export function getPatientById(patientId: string) {
@@ -240,32 +271,57 @@ export function getSessionsForPatient(patientId: string) {
 }
 
 export function getJoinedSessions(): PatientSessionJoined[] {
-  const patients = getPatients();
-  return getSessions()
-    .map((session) => {
-      const patient = patients.find((item) => item.id === session.patientId);
-      if (!patient) return null;
-      return {
-        patient,
-        session: session as ProcedureSession,
-        report: getReportBySessionId(session.id) ?? undefined,
-        media: [] as MediaFile[], // Media is loaded async when needed
-      } as PatientSessionJoined;
-    })
-    .filter((item): item is PatientSessionJoined => Boolean(item));
+  const patientsById = new Map<string, Patient>();
+  for (const patient of getPatients()) {
+    patientsById.set(patient.id, patient);
+  }
+
+  const reportsBySession = buildReportsBySessionMap();
+  const rawSessions = getStorage<ProcedureSession[]>(STORAGE_KEYS.sessions) ?? [];
+
+  const result: PatientSessionJoined[] = [];
+  for (const session of rawSessions) {
+    const patient = patientsById.get(session.patientId);
+    if (!patient) continue;
+    const report = reportsBySession.get(session.id)?.[0];
+    result.push({
+      patient,
+      session: {
+        ...session,
+        mediaFiles: session.mediaFiles ?? [],
+        report,
+      },
+      report,
+      media: [],
+    });
+  }
+  return result;
 }
 
-export function getJoinedSessionById(sessionId: string) {
-  return getJoinedSessions().find((item) => item.session.id === sessionId) ?? null;
+export function getJoinedSessionById(sessionId: string): PatientSessionJoined | null {
+  const session = getSessionById(sessionId);
+  if (!session) return null;
+  const patient = getPatientById(session.patientId);
+  if (!patient) return null;
+  const report = getReportBySessionId(session.id) ?? undefined;
+  return {
+    patient,
+    session,
+    report,
+    media: [],
+  };
 }
 
-export async function ensureJoinedSession(sessionId: string) {
-  const existing = getJoinedSessionById(sessionId);
-  if (existing) return existing;
+export async function ensureJoinedSession(sessionId: string, forceRefresh = false) {
+  if (!forceRefresh) {
+    const existing = getJoinedSessionById(sessionId);
+    if (existing) return existing;
+  }
 
   await Promise.all([
     getStorageAsync(STORAGE_KEYS.sessions),
     getStorageAsync(STORAGE_KEYS.patients),
+    getStorageAsync(STORAGE_KEYS.reports),
   ]);
   const fromCache = getJoinedSessionById(sessionId);
   if (fromCache) return fromCache;
@@ -273,7 +329,7 @@ export async function ensureJoinedSession(sessionId: string) {
   const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
   if (!response.ok) return null;
   const session = (await response.json()) as ProcedureSession;
-  const current = getSessions().map(stripSessionRuntimeFields);
+  const current = (getStorage<ProcedureSession[]>(STORAGE_KEYS.sessions) ?? []).map(stripSessionRuntimeFields);
   if (!current.some((item) => item.id === session.id)) {
     setStorageCache(STORAGE_KEYS.sessions, [...current, stripSessionRuntimeFields(session)]);
   }
@@ -284,11 +340,13 @@ export async function ensureJoinedSession(sessionId: string) {
 }
 
 export function saveMedia(sessionId: string, media: MediaFile[]) {
-  // Only update the session's mediaFiles reference (without dataUrl to save space).
-  updateSession(sessionId, { mediaFiles: media.map((m) => ({ ...m, dataUrl: '' })) });
+  void updateSession(sessionId, { mediaFiles: media.map((m) => ({ ...m, dataUrl: '' })) });
 }
 
-export function addMediaItem(sessionId: string, media: Omit<MediaFile, 'id' | 'capturedAt' | 'sessionId'> & Partial<Pick<MediaFile, 'id' | 'capturedAt'>>) {
+export function addMediaItem(
+  sessionId: string,
+  media: Omit<MediaFile, 'id' | 'capturedAt' | 'sessionId'> & Partial<Pick<MediaFile, 'id' | 'capturedAt'>>,
+) {
   const nextItem: MediaFile = {
     id: media.id ?? uuid(),
     sessionId,
@@ -301,18 +359,15 @@ export function addMediaItem(sessionId: string, media: Omit<MediaFile, 'id' | 'c
     type: media.type,
   };
 
-  // Save to server via addMediaItemAsync
   addMediaItemAsync(nextItem).catch(console.error);
   return nextItem;
 }
 
 export function updateMediaItem(sessionId: string, mediaId: string, updates: Partial<MediaFile>) {
-  // Delegate to server file storage
   updateMediaItemAsync(mediaId, { ...updates, sessionId }).catch(console.error);
 }
 
 export function deleteMediaItem(sessionId: string, mediaId: string) {
-  // Delegate to server file storage
   deleteMediaItemAsync(mediaId, sessionId).catch(console.error);
 }
 
@@ -335,7 +390,9 @@ export async function deleteReport(reportId: string): Promise<void> {
   );
 }
 
-export async function saveReport(reportInput: Omit<Report, 'id' | 'createdAt' | 'updatedAt'> & Partial<Pick<Report, 'id' | 'createdAt' | 'updatedAt'>>) {
+export async function saveReport(
+  reportInput: Omit<Report, 'id' | 'createdAt' | 'updatedAt'> & Partial<Pick<Report, 'id' | 'createdAt' | 'updatedAt'>>,
+) {
   const reports = getReports();
   const existing = reportInput.id ? reports.find((report) => report.id === reportInput.id) : null;
   const now = new Date().toISOString();
@@ -344,6 +401,8 @@ export async function saveReport(reportInput: Omit<Report, 'id' | 'createdAt' | 
     id: existing?.id ?? reportInput.id ?? uuid(),
     createdAt: existing?.createdAt ?? reportInput.createdAt ?? now,
     updatedAt: now,
+    printSelections: reportInput.printSelections ?? existing?.printSelections,
+    printedDocuments: reportInput.printedDocuments ?? existing?.printedDocuments,
   };
   const isUpdate = Boolean(reportInput.id);
   const response = await apiFetch(
@@ -359,7 +418,7 @@ export async function saveReport(reportInput: Omit<Report, 'id' | 'createdAt' | 
     throw new Error(body?.error || `Unable to save report (${response.status}).`);
   }
 
-  const saved = await response.json() as Report;
+  const saved = (await response.json()) as Report;
   const currentReports = getReports();
   const found = currentReports.some((item) => item.id === saved.id);
   setStorageCache(
@@ -373,13 +432,13 @@ export async function saveReport(reportInput: Omit<Report, 'id' | 'createdAt' | 
   if (session) {
     try {
       await updateSession(saved.sessionId, {
-        findings: saved.sections.find((section) => section.title.toLowerCase().includes('finding'))?.content ?? session.findings,
+        findings:
+          saved.sections.find((section) => section.title.toLowerCase().includes('finding'))?.content ??
+          session.findings,
         status: saved.status === 'final' ? 'completed' : session.status,
         completedAt: saved.status === 'final' ? new Date().toISOString() : session.completedAt,
       });
     } catch (error) {
-      // The report is already safely persisted. Do not turn a secondary
-      // session-summary failure into a duplicate report on retry.
       console.error('Report saved, but the session summary could not be updated:', error);
     }
   }
@@ -387,42 +446,80 @@ export async function saveReport(reportInput: Omit<Report, 'id' | 'createdAt' | 
   return saved;
 }
 
-export function saveTemplates(templates: ReportTemplate[]) {
-  setStorage(STORAGE_KEYS.templates, templates);
+/**
+ * Atomically persist print image selections (for all 4 modes) and/or record a printed document
+ * directly to MongoDB without touching report text sections.
+ */
+export async function patchReportPrintData(
+  reportId: string,
+  payload: {
+    printMode?: PrintMode;
+    selectedImages?: string[];
+    printSelections?: Partial<Record<PrintMode, string[]>>;
+    printedDocuments?: PrintedDocumentRecord[];
+    recordPrint?: {
+      mode: PrintMode;
+      selectedImages: string[];
+      printedAt?: string;
+      printedBy?: string;
+    };
+  },
+): Promise<Report> {
+  const response = await apiFetch(`/api/reports/${encodeURIComponent(reportId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error || `Unable to save print configuration (${response.status}).`);
+  }
+  const saved = (await response.json()) as Report;
+  const currentReports = getReports();
+  const found = currentReports.some((item) => item.id === saved.id);
+  setStorageCache(
+    STORAGE_KEYS.reports,
+    found
+      ? currentReports.map((item) => (item.id === saved.id ? saved : item))
+      : [...currentReports, saved],
+  );
+  return saved;
 }
 
-export function saveSettings(settings: AppSettings) {
-  setStorage(STORAGE_KEYS.settings, settings);
+export async function saveTemplates(templates: ReportTemplate[]) {
+  await setStorage(STORAGE_KEYS.templates, templates);
+}
+
+export async function saveSettings(settings: AppSettings) {
+  await setStorage(STORAGE_KEYS.settings, settings);
 }
 
 export function getDashboardStats() {
   const joined = getJoinedSessions();
   const now = new Date();
+  const todayStr = now.toDateString();
 
-  return {
-    todayTotalPatients: joined.filter((item) => {
-      try {
-        return new Date(item.session.scheduledAt).toDateString() === now.toDateString();
-      } catch {
-        return false;
+  let todayTotalPatients = 0;
+  let completedToday = 0;
+  let waitingNow = 0;
+  let monthTotal = 0;
+
+  for (const item of joined) {
+    if (item.session.status === 'waiting') waitingNow += 1;
+    try {
+      const scheduledDate = new Date(item.session.scheduledAt);
+      const isToday = scheduledDate.toDateString() === todayStr;
+      if (isToday) {
+        todayTotalPatients += 1;
+        if (item.session.status === 'completed') completedToday += 1;
       }
-    }).length,
-    completedToday: joined.filter((item) => {
-      try {
-        return item.session.status === 'completed' && new Date(item.session.scheduledAt).toDateString() === now.toDateString();
-      } catch {
-        return false;
+      if (isSameMonth(parseISO(item.session.scheduledAt), now)) {
+        monthTotal += 1;
       }
-    }).length,
-    waitingNow: joined.filter((item) => item.session.status === 'waiting').length,
-    monthTotal: joined.filter((item) => {
-      try {
-        return isSameMonth(parseISO(item.session.scheduledAt), now);
-      } catch {
-        return false;
-      }
-    }).length,
-  };
+    } catch {}
+  }
+
+  return { todayTotalPatients, completedToday, waitingNow, monthTotal };
 }
 
 export async function exportAllData(): Promise<AppBackup> {
@@ -444,16 +541,16 @@ export async function exportAllData(): Promise<AppBackup> {
 export async function importAllData(backup: AppBackup) {
   clearEndoStorage();
   await clearAllMediaAsync();
-  setStorage(STORAGE_KEYS.settings, backup.settings);
-  setStorage(STORAGE_KEYS.templates, backup.templates);
-  setStorage(STORAGE_KEYS.patients, backup.patients);
-  setStorage(STORAGE_KEYS.sessions, backup.sessions.map(stripSessionRuntimeFields));
-  setStorage(STORAGE_KEYS.reports, backup.reports);
-  if (backup.users) setStorage('endo_users', backup.users);
+  await setStorage(STORAGE_KEYS.settings, backup.settings);
+  await setStorage(STORAGE_KEYS.templates, backup.templates);
+  await setStorage(STORAGE_KEYS.patients, backup.patients);
+  await setStorage(STORAGE_KEYS.sessions, backup.sessions.map(stripSessionRuntimeFields));
+  await setStorage(STORAGE_KEYS.reports, backup.reports);
+  if (backup.users) await setStorage('endo_users', backup.users);
   if (backup.media) {
     await importMediaAsync(backup.media);
   }
-  setStorage(STORAGE_KEYS.seeded, true);
+  await setStorage(STORAGE_KEYS.seeded, true);
 }
 
 export async function resetAppData() {
@@ -462,28 +559,33 @@ export async function resetAppData() {
   seedAppData(true, false);
 }
 
-export function deleteTemplate(templateId: string) {
+export async function deleteTemplate(templateId: string) {
   const next = getTemplates().filter((template) => template.id !== templateId);
-  saveTemplates(next);
+  await saveTemplates(next);
 }
 
-export function upsertTemplate(template: ReportTemplate) {
+export async function upsertTemplate(template: ReportTemplate) {
   const templates = getTemplates();
   const exists = templates.some((item) => item.id === template.id);
   const next = exists ? templates.map((item) => (item.id === template.id ? template : item)) : [...templates, template];
-  saveTemplates(next);
+  await saveTemplates(next);
 }
 
 export async function removeSession(sessionId: string) {
-  const nextSessions = getSessions().filter((session) => session.id !== sessionId);
-  const nextReports = getReports().filter((report) => report.sessionId !== sessionId);
+  const nextSessions = (getStorage<ProcedureSession[]>(STORAGE_KEYS.sessions) ?? []).filter(
+    (session) => session.id !== sessionId,
+  );
+  const sessionReports = getReports().filter((report) => report.sessionId === sessionId);
+
   const deleted = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   if (deleted.ok) {
     setStorageCache(STORAGE_KEYS.sessions, nextSessions.map(stripSessionRuntimeFields));
   } else {
     await setStorage(STORAGE_KEYS.sessions, nextSessions.map(stripSessionRuntimeFields));
   }
-  await setStorage(STORAGE_KEYS.reports, nextReports);
-  removeStorage(getMediaStorageKey(sessionId));
+
+  // Delete session reports individually instead of overwriting the entire collection
+  await Promise.all(sessionReports.map((report) => deleteReport(report.id).catch(() => {})));
+  await removeStorage(getMediaStorageKey(sessionId));
   await deleteMediaForSessionAsync(sessionId);
 }

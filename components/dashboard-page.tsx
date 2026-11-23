@@ -1,39 +1,31 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useMemo } from 'react';
 import { ArrowRight, FileText, PlusCircle, Users } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { PageHeader } from '@/components/shared/page-header';
 import { StatusBadge } from '@/components/shared/status-badge';
 import { EmptyState } from '@/components/shared/empty-state';
-import { LoadingCardGrid, LoadingTable } from '@/components/shared/loading-skeleton';
 import { getDashboardStats, getJoinedSessions } from '@/lib/queries';
 import { formatDateTime, getProcedureLabel, isTodayIso } from '@/lib/utils';
-import { PatientSessionJoined } from '@/lib/types';
 import { useAppState } from '@/components/app-provider';
 import { useLocale } from '@/hooks/use-locale';
 
 export function DashboardPage() {
   const { t } = useLocale();
   const { dataVersion, role } = useAppState();
-  const [loading, setLoading] = useState(true);
-  const [todayItems, setTodayItems] = useState<PatientSessionJoined[]>([]);
-  const [stats, setStats] = useState({ todayTotalPatients: 0, completedToday: 0, waitingNow: 0, monthTotal: 0 });
 
-  useEffect(() => {
-    setLoading(true);
-    const timer = window.setTimeout(() => {
-      const joined = getJoinedSessions()
-        .filter((item) => isTodayIso(item.session.scheduledAt))
-        .sort((a, b) => new Date(a.session.scheduledAt).getTime() - new Date(b.session.scheduledAt).getTime());
-      setTodayItems(joined);
-      setStats(getDashboardStats());
-      setLoading(false);
-    }, 250);
-
-    return () => window.clearTimeout(timer);
+  const { todayItems, stats } = useMemo(() => {
+    void dataVersion;
+    const joined = getJoinedSessions()
+      .filter((item) => isTodayIso(item.session.scheduledAt))
+      .sort((a, b) => new Date(a.session.scheduledAt).getTime() - new Date(b.session.scheduledAt).getTime());
+    return {
+      todayItems: joined,
+      stats: getDashboardStats(),
+    };
   }, [dataVersion]);
 
   return (
@@ -64,36 +56,30 @@ export function DashboardPage() {
         }
       />
 
-      {loading ? (
-        <LoadingCardGrid />
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {[
-            { label: t.dashboard.todayTotalPatients, value: stats.todayTotalPatients },
-            { label: t.dashboard.completedToday, value: stats.completedToday },
-            { label: t.dashboard.waitingNow, value: stats.waitingNow },
-            { label: t.dashboard.monthTotal, value: stats.monthTotal },
-          ].map((item) => (
-            <Card key={item.label}>
-              <CardHeader>
-                <CardTitle className="text-sm font-medium text-muted-foreground">{item.label}</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-semibold text-foreground">{item.value}</p>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-      )}
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        {[
+          { label: t.dashboard.todayTotalPatients, value: stats.todayTotalPatients },
+          { label: t.dashboard.completedToday, value: stats.completedToday },
+          { label: t.dashboard.waitingNow, value: stats.waitingNow },
+          { label: t.dashboard.monthTotal, value: stats.monthTotal },
+        ].map((item) => (
+          <Card key={item.label}>
+            <CardHeader>
+              <CardTitle className="text-sm font-medium text-muted-foreground">{item.label}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-3xl font-semibold text-foreground">{item.value}</p>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
 
       <Card>
         <CardHeader>
           <CardTitle>{t.dashboard.todayProcedureList}</CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
-            <LoadingTable />
-          ) : todayItems.length === 0 ? (
+          {todayItems.length === 0 ? (
             <EmptyState
               icon={<CalendarPlaceholder />}
               title={t.dashboard.noProcedures}

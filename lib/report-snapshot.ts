@@ -2,6 +2,8 @@ import {
   addMediaItemAsync,
   deleteMediaItemAsync,
   getMediaForSessionAsync,
+  uploadMediaBlobToServer,
+  type MediaContext,
 } from "@/lib/media-db";
 import {
   AppSettings,
@@ -168,9 +170,15 @@ export async function saveReportSnapshot({
   settings: AppSettings;
 }): Promise<MediaFile> {
   const html = buildReportHtmlBody({ patient, session, report, settings });
+  const context: MediaContext = {
+    patientName: patient.fullName,
+    patientCode: patient.patientCode,
+    procedureType: session.procedureType,
+    scheduledAt: session.scheduledAt,
+  };
 
   // Find existing snapshot for the same reportId and remove it
-  const existingMedia = await getMediaForSessionAsync(session.id);
+  const existingMedia = await getMediaForSessionAsync(session.id, context);
   const existing = existingMedia.find(
     (m) => m.type === "report" && m.reportId === report.id,
   );
@@ -183,10 +191,11 @@ export async function saveReportSnapshot({
     : existingReports.length + 1;
 
   if (existing) {
-    await deleteMediaItemAsync(existing.id, session.id);
+    await deleteMediaItemAsync(existing.id, session.id, context);
   }
 
   const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+  const htmlBlob = new Blob([html], { type: "text/html;charset=utf-8" });
 
   const media: MediaFile = {
     id: uuid(),
@@ -198,8 +207,14 @@ export async function saveReportSnapshot({
     label: `Report ${reportNumber}${report.status === "final" ? " (Final)" : " (Draft)"}`,
     capturedAt: new Date().toISOString(),
     reportId: report.id,
+    size: htmlBlob.size,
+    isSynced: false,
   };
 
-  await addMediaItemAsync(media);
+  await addMediaItemAsync(media, context, htmlBlob);
+  const uploaded = await uploadMediaBlobToServer(media, htmlBlob, context, 1);
+  if (uploaded.ok) {
+    media.isSynced = true;
+  }
   return media;
 }

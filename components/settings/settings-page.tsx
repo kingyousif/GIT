@@ -106,10 +106,10 @@ export function SettingsPageContent() {
     setTemplates(getTemplates());
   }, [dataVersion, reset, settings]);
 
-  const onSaveSettings = (values: AppSettings) => {
+  const onSaveSettings = async (values: AppSettings) => {
     try {
-      saveSettings(values);
-      refreshSettings();
+      await saveSettings(values);
+      await refreshSettings();
       toast.success("Settings saved successfully.");
     } catch (error) {
       console.error(error);
@@ -152,7 +152,7 @@ export function SettingsPageContent() {
     setTemplateDialogOpen(true);
   };
 
-  const saveTemplate = () => {
+  const saveTemplate = async () => {
     if (!templateDraft) return;
     const parsed = templateSchema.safeParse({
       id: templateDraft.id,
@@ -171,10 +171,10 @@ export function SettingsPageContent() {
     }
 
     try {
-      upsertTemplate(parsed.data);
+      await upsertTemplate(parsed.data);
       setTemplates(getTemplates());
       setTemplateDialogOpen(false);
-      refreshData();
+      await refreshData();
       toast.success("Template saved successfully.");
     } catch (error) {
       console.error(error);
@@ -201,7 +201,7 @@ export function SettingsPageContent() {
       />
 
       <Tabs defaultValue="hospital" className="space-y-6">
-        <TabsList className="w-full justify-cente overflow-auto">
+        <TabsList className="w-full justify-center overflow-auto">
           <TabsTrigger className="flex-1" value="hospital">
             {t.settings.hospitalInfo}
           </TabsTrigger>
@@ -663,20 +663,21 @@ export function SettingsPageContent() {
                     {templateDraft.sections.map((section, index) => {
                       const currentTitleColor =
                         section.titleColor || "#0f172a";
+                      const isDefaultNavy = currentTitleColor.toLowerCase() === "#0f172a";
                       return (
                         <div
                           key={index}
                           className="grid gap-3 rounded-2xl border border-card-border p-4 transition-all"
                           style={{
                             borderLeftWidth: "4px",
-                            borderLeftColor: currentTitleColor,
+                            borderLeftColor: isDefaultNavy ? "var(--primary)" : currentTitleColor,
                           }}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-card-border/60 pb-3">
                             <div className="flex flex-1 items-center gap-2 min-w-[200px]">
                               <span
                                 className="h-3.5 w-3.5 rounded-full shrink-0 shadow-2xs transition-colors"
-                                style={{ backgroundColor: currentTitleColor }}
+                                style={{ backgroundColor: isDefaultNavy ? "var(--primary)" : currentTitleColor }}
                               />
                               <Input
                                 value={section.title}
@@ -700,7 +701,7 @@ export function SettingsPageContent() {
                                 }
                                 placeholder={t.settings.sectionTitle}
                                 className="font-bold text-sm tracking-wide"
-                                style={{ color: currentTitleColor }}
+                                style={{ color: isDefaultNavy ? undefined : currentTitleColor }}
                               />
                             </div>
 
@@ -872,12 +873,12 @@ export function SettingsPageContent() {
             </Button>
             <Button
               variant="destructive"
-              onClick={() => {
+              onClick={async () => {
                 if (!templateDeleteId) return;
-                removeTemplate(templateDeleteId);
+                await removeTemplate(templateDeleteId);
                 setTemplates(getTemplates());
                 setTemplateDeleteId(null);
-                refreshData();
+                await refreshData();
                 toast.success("Template deleted.");
               }}
             >
@@ -1036,7 +1037,7 @@ function Field({
     <div className={className}>
       <Label className="mb-2 block">{label}</Label>
       {children}
-      {error ? <p className="mt-1 text-sm text-rose-600">{error}</p> : null}
+      {error ? <p className="mt-1 text-sm text-rose-600 dark:text-rose-400">{error}</p> : null}
     </div>
   );
 }

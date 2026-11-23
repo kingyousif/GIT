@@ -23,6 +23,14 @@ export const reportSectionSchema = z.object({
   titleColor: z.string().optional(),
 });
 
+export const printedDocumentSchema = z.object({
+  mode: z.enum(['report-5', 'report-6', 'images-only', 'images-15']),
+  selectedImages: z.array(z.string()).default([]),
+  printedAt: z.string(),
+  printedBy: z.string().optional(),
+  printCount: z.number().int().min(1).default(1),
+});
+
 export const reportSchema = z.object({
   doctorName: z.string().min(2, 'Doctor name is required.'),
   templateUsed: z.string().optional(),
@@ -36,6 +44,8 @@ export const reportSchema = z.object({
   freeReportHtml: z.string().optional(),
   selectedImages: z.array(z.string()).optional(),
   printMode: z.string().optional(),
+  printSelections: z.record(z.string(), z.array(z.string())).optional(),
+  printedDocuments: z.array(printedDocumentSchema).optional(),
   status: z.enum(['draft', 'final']),
 });
 

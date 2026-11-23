@@ -6,24 +6,42 @@ const isBrowser = typeof window !== "undefined";
 // In-memory cache — populated from backend
 const cache = new Map<string, unknown>();
 let essentialsLoaded = false;
+let inFlightInit: Promise<void> | null = null;
+let legacyPurged = false;
+
+const LEGACY_SERVER_KEYS = new Set<string>([
+  STORAGE_KEYS.patients,
+  STORAGE_KEYS.sessions,
+  STORAGE_KEYS.reports,
+  STORAGE_KEYS.templates,
+  STORAGE_KEYS.settings,
+  STORAGE_KEYS.seeded,
+  STORAGE_KEYS.users,
+  STORAGE_KEYS.role,
+]);
 
 /**
- * Load settings, templates, patients, sessions, and reports from backend on startup.
- * Aggressively purges client localStorage to ensure patients/settings reside only on server database.
+ * Load settings, templates, patients, sessions, and reports from backend on startup / sync.
+ * Only purges legacy server-entity keys from localStorage while PRESERVING user UI preferences
+ * like crop settings (`endo_crop_*`), theme (`endo_theme`), session (`endo_session`), and local print cache.
  */
 export async function initStorageCache(force = false): Promise<void> {
   if (!isBrowser) return;
   if (essentialsLoaded && !force) return;
+  if (inFlightInit && !force) return inFlightInit;
 
-  // Clear client local storage of patients, sessions, reports, templates, settings
-  try {
-    for (const key of Object.keys(window.localStorage)) {
-      if (key.startsWith('endo_') && key !== 'endo_session') {
-        window.localStorage.removeItem(key);
+  // Purge ONLY legacy server-data keys from localStorage once per page load
+  if (!legacyPurged) {
+    legacyPurged = true;
+    try {
+      for (const key of Object.keys(window.localStorage)) {
+        if (LEGACY_SERVER_KEYS.has(key) || key.startsWith("endo_media_")) {
+          window.localStorage.removeItem(key);
+        }
       }
+    } catch (err) {
+      console.error("Failed to clear legacy client localStorage:", err);
     }
-  } catch (err) {
-    console.error('Failed to clear client localStorage:', err);
   }
 
   const keys = [
@@ -35,7 +53,7 @@ export async function initStorageCache(force = false): Promise<void> {
     STORAGE_KEYS.seeded,
   ];
 
-  await Promise.all(
+  const loadPromise = Promise.all(
     keys.map(async (key) => {
       try {
         const res = await apiFetch(`/api/storage/${encodeURIComponent(key)}`);
@@ -48,11 +66,29 @@ export async function initStorageCache(force = false): Promise<void> {
       } catch (err) {
         console.error(`Failed to load ${key} from server:`, err);
       }
+    }),
+  )
+    .then(() => {
+      essentialsLoaded = true;
     })
-  );
+    .finally(() => {
+      if (inFlightInit === loadPromise) {
+        inFlightInit = null;
+      }
+    });
 
-  essentialsLoaded = true;
+  inFlightInit = loadPromise;
+  return loadPromise;
 }
+
+const ESSENTIAL_KEYS = new Set<string>([
+  STORAGE_KEYS.settings,
+  STORAGE_KEYS.templates,
+  STORAGE_KEYS.patients,
+  STORAGE_KEYS.sessions,
+  STORAGE_KEYS.reports,
+  STORAGE_KEYS.seeded,
+]);
 
 /**
  * Read a value from memory cache. If not found and not essential, starts async fetch from backend.
@@ -64,14 +100,7 @@ export function getStorage<T>(key: string): T | null {
     return cache.get(key) as T;
   }
 
-  const isEssentialKey = [
-    STORAGE_KEYS.settings,
-    STORAGE_KEYS.templates,
-    STORAGE_KEYS.patients,
-    STORAGE_KEYS.sessions,
-    STORAGE_KEYS.reports,
-    STORAGE_KEYS.seeded,
-  ].includes(key as any);
+  const isEssentialKey = ESSENTIAL_KEYS.has(key);
 
   if (!isEssentialKey) {
     const fetchingKey = `fetching_${key}`;
@@ -83,7 +112,7 @@ export function getStorage<T>(key: string): T | null {
           cache.delete(fetchingKey);
           if (value !== null) {
             cache.set(key, value);
-            window.dispatchEvent(new CustomEvent('endo_storage_update', { detail: { key, value } }));
+            window.dispatchEvent(new CustomEvent("endo_storage_update", { detail: { key, value } }));
           }
         })
         .catch((err) => {
@@ -100,7 +129,7 @@ export function getStorage<T>(key: string): T | null {
 export function setStorageCache<T>(key: string, value: T): void {
   if (!isBrowser) return;
   cache.set(key, value);
-  window.dispatchEvent(new CustomEvent('endo_storage_update', { detail: { key, value } }));
+  window.dispatchEvent(new CustomEvent("endo_storage_update", { detail: { key, value } }));
 }
 
 /**
@@ -125,7 +154,7 @@ export async function getStorageAsync<T>(key: string): Promise<T | null> {
 }
 
 /**
- * Write a value — updates memory cache and persists directly to backend. No localStorage write.
+ * Write a value — updates memory cache and persists directly to backend.
  */
 export async function setStorage<T>(key: string, value: T): Promise<void> {
   if (!isBrowser) return;
@@ -158,20 +187,17 @@ export async function updateStorage<T>(key: string, updater: (prev: T) => T): Pr
 }
 
 /**
- * Delete a value from cache and backend. No localStorage write.
+ * Delete a value from cache and backend.
  */
 export async function removeStorage(key: string): Promise<void> {
   if (!isBrowser) return;
 
-  console.log(`[Storage] removeStorage called for key: ${key}`);
   cache.delete(key);
 
   try {
-    console.log(`[Storage] Sending DELETE request for key: ${key}...`);
     const res = await apiFetch(`/api/storage/${encodeURIComponent(key)}`, {
       method: "DELETE",
     });
-    console.log(`[Storage] DELETE response status for ${key}:`, res.status, res.statusText);
     if (!res.ok) {
       console.error(`[Storage] Failed to delete ${key}: status ${res.status}`);
     }
@@ -199,7 +225,7 @@ export function clearEndoStorage(): void {
   );
 
   for (const key of removableKeys) {
-    removeStorage(key);
+    void removeStorage(key);
   }
 
   const mediaKeys: string[] = [];
@@ -209,5 +235,5 @@ export function clearEndoStorage(): void {
       if (key?.startsWith("endo_media_")) mediaKeys.push(key);
     }
   } catch {}
-  mediaKeys.forEach((key) => removeStorage(key));
+  mediaKeys.forEach((key) => void removeStorage(key));
 }
