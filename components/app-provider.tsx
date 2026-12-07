@@ -96,9 +96,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (now - lastSyncRef.current < MIN_FOCUS_SYNC_INTERVAL_MS) return;
       lastSyncRef.current = now;
       initStorageCache(true)
-        .then(() => {
-          setSettings(readSettings());
-          setDataVersion((prev) => prev + 1);
+        .then((changed) => {
+          if (changed) {
+            setSettings(readSettings());
+            setDataVersion((prev) => prev + 1);
+          }
         })
         .catch(() => {});
     };

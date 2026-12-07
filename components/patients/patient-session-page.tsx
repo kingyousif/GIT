@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { z } from "zod";
 import { toast } from "sonner";
@@ -146,6 +146,9 @@ export function PatientSessionPage() {
 
   const [editorReport, setEditorReport] = useState<Report | null>(null);
   const [isCreatingReport, setIsCreatingReport] = useState(false);
+  const [editorSessionKey, setEditorSessionKey] = useState(0);
+  const editOpenRef = useRef(editOpen);
+  editOpenRef.current = editOpen;
   const [selectedPrintReportId, setSelectedPrintReportId] =
     useState<string>("");
   const [selectedPrintMode, setSelectedPrintMode] = useState<PrintMode | undefined>(undefined);
@@ -207,26 +210,28 @@ export function PatientSessionPage() {
     const load = async () => {
       let joined = getJoinedSessionById(params.id) ?? (await ensureJoinedSession(params.id));
       if (cancelled) return;
-      setRecord(joined);
+      setRecord((prev) => (joined ? joined : prev?.session.id === params.id ? prev : null));
       setLookupDoneForId(params.id);
       if (!joined) return;
       setHistory(getSessionsForPatient(joined.patient.id));
-      setEditValues({
-        fullName: joined.patient.fullName,
-        age: joined.patient.age,
-        dateOfBirth: joined.patient.dateOfBirth ?? "",
-        gender: joined.patient.gender,
-        phone: joined.patient.phone,
-        address: joined.patient.address ?? "",
-        referredBy: joined.patient.referredBy ?? "",
-        procedureType: joined.session.procedureType,
-        doctorName: joined.session.doctorName,
-        scheduledAt: toDatetimeLocalValue(joined.session.scheduledAt),
-        indication: joined.session.indication,
-        preparation: joined.session.preparation,
-        sedation: joined.session.sedation,
-        status: joined.session.status,
-      });
+      if (!editOpenRef.current) {
+        setEditValues({
+          fullName: joined.patient.fullName,
+          age: joined.patient.age,
+          dateOfBirth: joined.patient.dateOfBirth ?? "",
+          gender: joined.patient.gender,
+          phone: joined.patient.phone,
+          address: joined.patient.address ?? "",
+          referredBy: joined.patient.referredBy ?? "",
+          procedureType: joined.session.procedureType,
+          doctorName: joined.session.doctorName,
+          scheduledAt: toDatetimeLocalValue(joined.session.scheduledAt),
+          indication: joined.session.indication,
+          preparation: joined.session.preparation,
+          sedation: joined.session.sedation,
+          status: joined.session.status,
+        });
+      }
       getMediaForSessionAsync(joined.session.id, {
         patientName: joined.patient.fullName,
         patientCode: joined.patient.patientCode,
@@ -336,7 +341,28 @@ export function PatientSessionPage() {
             >
               <PlusCircle className="h-4 w-4" /> {t.patientSession.newVisit}
             </Button>
-            <Button variant="outline" onClick={() => setEditOpen(true)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setEditValues({
+                  fullName: record.patient.fullName,
+                  age: record.patient.age,
+                  dateOfBirth: record.patient.dateOfBirth ?? "",
+                  gender: record.patient.gender,
+                  phone: record.patient.phone,
+                  address: record.patient.address ?? "",
+                  referredBy: record.patient.referredBy ?? "",
+                  procedureType: record.session.procedureType,
+                  doctorName: record.session.doctorName,
+                  scheduledAt: toDatetimeLocalValue(record.session.scheduledAt),
+                  indication: record.session.indication,
+                  preparation: record.session.preparation,
+                  sedation: record.session.sedation,
+                  status: record.session.status,
+                });
+                setEditOpen(true);
+              }}
+            >
               <Pencil className="h-4 w-4" /> {t.common.edit}
             </Button>
           </div>
@@ -511,7 +537,7 @@ export function PatientSessionPage() {
           />
         </TabsContent>
 
-        <TabsContent value="report">
+        <TabsContent value="report" keepMounted>
           {!editorReport && !isCreatingReport ? (
             <Card>
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-4">
@@ -522,6 +548,7 @@ export function PatientSessionPage() {
                   onClick={() => {
                     setEditorReport(null);
                     setIsCreatingReport(true);
+                    setEditorSessionKey((k) => k + 1);
                   }}
                   className="flex items-center gap-2"
                 >
@@ -620,6 +647,7 @@ export function PatientSessionPage() {
                                     onClick={() => {
                                       setEditorReport(r);
                                       setIsCreatingReport(false);
+                                      setEditorSessionKey((k) => k + 1);
                                     }}
                                     className="h-8 px-2 flex items-center gap-1"
                                   >
@@ -693,6 +721,7 @@ export function PatientSessionPage() {
                   onClick={() => {
                     setEditorReport(null);
                     setIsCreatingReport(false);
+                    void refreshData({ refetch: false });
                   }}
                 >
                   ← Back to Reports List
@@ -702,7 +731,7 @@ export function PatientSessionPage() {
                 </div>
               </div>
               <Tabs
-                key={editorReport?.id ?? "new-report"}
+                key={editorSessionKey}
                 defaultValue={editorReport?.freeReportHtml ? "free" : "structured"}
                 className="space-y-4"
               >
@@ -712,7 +741,7 @@ export function PatientSessionPage() {
                   </TabsTrigger>
                   <TabsTrigger value="free">{t.freeReport.freeTab}</TabsTrigger>
                 </TabsList>
-                <TabsContent value="structured">
+                <TabsContent value="structured" keepMounted>
                   <ReportBuilder
                     patient={record.patient}
                     session={record.session}
@@ -720,7 +749,7 @@ export function PatientSessionPage() {
                     settings={settings}
                     onAfterSave={async (saved) => {
                       setSelectedPrintReportId(saved.id);
-                      await refreshData();
+                      await refreshData({ refetch: false });
                       if (saved.status === "final") {
                         setEditorReport(null);
                         setIsCreatingReport(false);
@@ -735,7 +764,7 @@ export function PatientSessionPage() {
                     }}
                   />
                 </TabsContent>
-                <TabsContent value="free">
+                <TabsContent value="free" keepMounted>
                   <FreeReportEditor
                     patient={record.patient}
                     session={record.session}
@@ -743,7 +772,7 @@ export function PatientSessionPage() {
                     settings={settings}
                     onAfterSave={async (saved) => {
                       setSelectedPrintReportId(saved.id);
-                      await refreshData();
+                      await refreshData({ refetch: false });
                       if (saved.status === "final") {
                         setEditorReport(null);
                         setIsCreatingReport(false);

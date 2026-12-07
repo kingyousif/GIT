@@ -401,8 +401,10 @@ export async function saveReport(
     id: existing?.id ?? reportInput.id ?? uuid(),
     createdAt: existing?.createdAt ?? reportInput.createdAt ?? now,
     updatedAt: now,
-    printSelections: reportInput.printSelections ?? existing?.printSelections,
-    printedDocuments: reportInput.printedDocuments ?? existing?.printedDocuments,
+    selectedImages: existing?.selectedImages ?? reportInput.selectedImages,
+    printMode: existing?.printMode ?? reportInput.printMode,
+    printSelections: existing?.printSelections ?? reportInput.printSelections,
+    printedDocuments: existing?.printedDocuments ?? reportInput.printedDocuments,
   };
   const isUpdate = Boolean(reportInput.id);
   const response = await apiFetch(

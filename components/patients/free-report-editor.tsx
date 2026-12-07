@@ -30,15 +30,19 @@ export function FreeReportEditor({ patient, session, report, settings, onAfterSa
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<Date | null>(null);
 
   const persistedReportRef = useRef<Report | null>(report ?? null);
-  const currentReportIdRef = useRef<string | undefined>(report?.id);
+  const propReportIdRef = useRef<string | undefined>(report?.id);
+  const savingPromiseRef = useRef<Promise<void> | null>(null);
   const lastSavedContentRef = useRef<string>(report?.freeReportHtml || '');
   const contentRef = useRef<string>(content);
   contentRef.current = content;
 
-  // Sync only when switching to a genuinely different report
+  // Sync only when parent explicitly switches to a genuinely different report
   useEffect(() => {
-    if (report?.id !== currentReportIdRef.current) {
-      currentReportIdRef.current = report?.id;
+    const incomingId = report?.id;
+    const prevPropId = propReportIdRef.current;
+    propReportIdRef.current = incomingId;
+
+    if (incomingId !== prevPropId && incomingId !== persistedReportRef.current?.id) {
       persistedReportRef.current = report ?? null;
       const nextHtml = report?.freeReportHtml || '<p></p>';
       setContent(nextHtml);
@@ -55,60 +59,77 @@ export function FreeReportEditor({ patient, session, report, settings, onAfterSa
 
   const handleSave = useCallback(
     async (status: 'draft' | 'final', openPrint = false, isAutoSave = false) => {
-      if (!isAutoSave) setSaving(true);
-      const savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
-      const htmlToSave = contentRef.current;
+      // Prevent overlapping autosave & manual save races
+      if (savingPromiseRef.current) {
+        if (isAutoSave) return;
+        await savingPromiseRef.current.catch(() => null);
+      }
 
+      const runSave = async () => {
+        if (!isAutoSave) setSaving(true);
+        const savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+        const htmlToSave = contentRef.current;
+
+        try {
+          const currentReport = persistedReportRef.current;
+          const saved = await saveReport({
+            id: currentReport?.id,
+            createdAt: currentReport?.createdAt,
+            sessionId: session.id,
+            doctorName: currentReport?.doctorName || session.doctorName,
+            templateUsed: currentReport?.templateUsed ?? report?.templateUsed,
+            sections: currentReport?.sections || report?.sections || [{ title: 'Free Report', content: 'See free-form report.' }],
+            diagnosis: currentReport?.diagnosis || report?.diagnosis || [],
+            recommendations: currentReport?.recommendations || report?.recommendations || [],
+            followUp: currentReport?.followUp ?? report?.followUp,
+            biopsy: currentReport?.biopsy ?? report?.biopsy ?? false,
+            biopsyLocation: currentReport?.biopsyLocation ?? report?.biopsyLocation,
+            biopsySentTo: currentReport?.biopsySentTo ?? report?.biopsySentTo,
+            status,
+            freeReportHtml: htmlToSave,
+            selectedImages: currentReport?.selectedImages || report?.selectedImages,
+            printMode: currentReport?.printMode || report?.printMode,
+            printSelections: currentReport?.printSelections || report?.printSelections,
+            printedDocuments: currentReport?.printedDocuments || report?.printedDocuments,
+          });
+
+          persistedReportRef.current = saved;
+          lastSavedContentRef.current = htmlToSave;
+
+          saveReportSnapshot({ patient, session, report: saved, settings }).catch((snapshotError) => {
+            console.error('Snapshot failed:', snapshotError);
+          });
+
+          if (isAutoSave) {
+            setLastAutoSavedAt(new Date());
+            return;
+          }
+
+          await onAfterSave?.(saved);
+          if (openPrint) await onOpenPrint?.(saved);
+          toast.success(status === 'final' ? t.reportBuilder.reportFinalized : t.reportBuilder.draftSaved);
+
+          if (typeof window !== 'undefined' && Math.abs(window.scrollY - savedScrollY) > 5) {
+            window.scrollTo({ top: savedScrollY, behavior: 'instant' as ScrollBehavior });
+          }
+        } catch (err) {
+          console.error(err);
+          if (!isAutoSave) {
+            toast.error('Failed to save report.');
+          }
+        } finally {
+          if (!isAutoSave) setSaving(false);
+        }
+      };
+
+      const promise = runSave();
+      savingPromiseRef.current = promise;
       try {
-        const currentReport = persistedReportRef.current;
-        const saved = await saveReport({
-          id: currentReport?.id,
-          createdAt: currentReport?.createdAt,
-          sessionId: session.id,
-          doctorName: currentReport?.doctorName || session.doctorName,
-          templateUsed: currentReport?.templateUsed ?? report?.templateUsed,
-          sections: currentReport?.sections || report?.sections || [{ title: 'Free Report', content: 'See free-form report.' }],
-          diagnosis: currentReport?.diagnosis || report?.diagnosis || [],
-          recommendations: currentReport?.recommendations || report?.recommendations || [],
-          followUp: currentReport?.followUp ?? report?.followUp,
-          biopsy: currentReport?.biopsy ?? report?.biopsy ?? false,
-          biopsyLocation: currentReport?.biopsyLocation ?? report?.biopsyLocation,
-          biopsySentTo: currentReport?.biopsySentTo ?? report?.biopsySentTo,
-          status,
-          freeReportHtml: htmlToSave,
-          selectedImages: currentReport?.selectedImages || report?.selectedImages,
-          printMode: currentReport?.printMode || report?.printMode,
-          printSelections: currentReport?.printSelections || report?.printSelections,
-          printedDocuments: currentReport?.printedDocuments || report?.printedDocuments,
-        });
-
-        persistedReportRef.current = saved;
-        currentReportIdRef.current = saved.id;
-        lastSavedContentRef.current = htmlToSave;
-
-        saveReportSnapshot({ patient, session, report: saved, settings }).catch((snapshotError) => {
-          console.error('Snapshot failed:', snapshotError);
-        });
-
-        if (isAutoSave) {
-          setLastAutoSavedAt(new Date());
-          return;
-        }
-
-        await onAfterSave?.(saved);
-        if (openPrint) await onOpenPrint?.(saved);
-        toast.success(status === 'final' ? t.reportBuilder.reportFinalized : t.reportBuilder.draftSaved);
-
-        if (typeof window !== 'undefined' && Math.abs(window.scrollY - savedScrollY) > 5) {
-          window.scrollTo({ top: savedScrollY, behavior: 'instant' as ScrollBehavior });
-        }
-      } catch (err) {
-        console.error(err);
-        if (!isAutoSave) {
-          toast.error('Failed to save report.');
-        }
+        await promise;
       } finally {
-        if (!isAutoSave) setSaving(false);
+        if (savingPromiseRef.current === promise) {
+          savingPromiseRef.current = null;
+        }
       }
     },
     [onAfterSave, onOpenPrint, patient, report, session, settings, t.reportBuilder.draftSaved, t.reportBuilder.reportFinalized],

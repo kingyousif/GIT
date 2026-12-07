@@ -31,7 +31,7 @@ import {
   Heading2,
   Heading3,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { getEditorConfig, EditorToolConfig } from '@/lib/editor-config';
 
@@ -663,6 +663,9 @@ export function RichTextEditor({
   compact = false,
 }: RichTextEditorProps) {
   const editorConfig = useMemo(() => getEditorConfig(), []);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const lastEmittedRef = useRef<string>(value || '');
 
   const editor = useEditor({
     extensions: [
@@ -683,7 +686,9 @@ export function RichTextEditor({
     editable: !disabled,
     immediatelyRender: false,
     onUpdate: ({ editor }) => {
-      onChange(editor.getHTML());
+      const html = editor.getHTML();
+      lastEmittedRef.current = html;
+      onChangeRef.current(html);
     },
     editorProps: {
       attributes: {
@@ -695,12 +700,23 @@ export function RichTextEditor({
     },
   });
 
-  // Sync external value changes (e.g. when form resets)
+  // Sync ONLY genuine external value changes (e.g. template applied or switching reports).
+  // Never overwrite in-progress typing with stale prop echoes or empty '<p></p>' mismatches.
   useEffect(() => {
     if (!editor) return;
-    if (editor.getHTML() !== value) {
-      editor.commands.setContent(value || '', false);
+    const incoming = value || '';
+    if (incoming === lastEmittedRef.current) return;
+    const currentHtml = editor.getHTML();
+    if (currentHtml === incoming) {
+      lastEmittedRef.current = incoming;
+      return;
     }
+    if (!incoming && currentHtml === '<p></p>') {
+      lastEmittedRef.current = incoming;
+      return;
+    }
+    lastEmittedRef.current = incoming;
+    editor.commands.setContent(incoming, false);
   }, [value, editor]);
 
   useEffect(() => {

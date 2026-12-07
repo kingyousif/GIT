@@ -6,7 +6,7 @@ const isBrowser = typeof window !== "undefined";
 // In-memory cache — populated from backend
 const cache = new Map<string, unknown>();
 let essentialsLoaded = false;
-let inFlightInit: Promise<void> | null = null;
+let inFlightInit: Promise<boolean> | null = null;
 let legacyPurged = false;
 
 const LEGACY_SERVER_KEYS = new Set<string>([
@@ -22,12 +22,13 @@ const LEGACY_SERVER_KEYS = new Set<string>([
 
 /**
  * Load settings, templates, patients, sessions, and reports from backend on startup / sync.
+ * Returns `true` if any cached server key actually changed (or on initial load), `false` if unchanged.
  * Only purges legacy server-entity keys from localStorage while PRESERVING user UI preferences
  * like crop settings (`endo_crop_*`), theme (`endo_theme`), session (`endo_session`), and local print cache.
  */
-export async function initStorageCache(force = false): Promise<void> {
-  if (!isBrowser) return;
-  if (essentialsLoaded && !force) return;
+export async function initStorageCache(force = false): Promise<boolean> {
+  if (!isBrowser) return false;
+  if (essentialsLoaded && !force) return false;
   if (inFlightInit && !force) return inFlightInit;
 
   // Purge ONLY legacy server-data keys from localStorage once per page load
@@ -53,6 +54,8 @@ export async function initStorageCache(force = false): Promise<void> {
     STORAGE_KEYS.seeded,
   ];
 
+  let anyChanged = !essentialsLoaded;
+
   const loadPromise = Promise.all(
     keys.map(async (key) => {
       try {
@@ -60,6 +63,12 @@ export async function initStorageCache(force = false): Promise<void> {
         if (res.ok) {
           const value = await res.json();
           if (value !== null) {
+            if (!anyChanged) {
+              const prev = cache.get(key);
+              if (prev === undefined || JSON.stringify(prev) !== JSON.stringify(value)) {
+                anyChanged = true;
+              }
+            }
             cache.set(key, value);
           }
         }
@@ -70,6 +79,7 @@ export async function initStorageCache(force = false): Promise<void> {
   )
     .then(() => {
       essentialsLoaded = true;
+      return anyChanged;
     })
     .finally(() => {
       if (inFlightInit === loadPromise) {

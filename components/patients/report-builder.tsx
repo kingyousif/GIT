@@ -243,7 +243,12 @@ export function ReportBuilder({
   const primaryTemplate = matchingTemplates[0] || allTemplates[0] || null;
 
   const persistedReportRef = useRef<Report | null>(report ?? null);
-  const currentReportIdRef = useRef<string | undefined>(report?.id);
+  const propReportIdRef = useRef<string | undefined>(report?.id);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const primaryTemplateRef = useRef(primaryTemplate);
+  primaryTemplateRef.current = primaryTemplate;
+  const savingPromiseRef = useRef<Promise<Report | null> | null>(null);
   const lastSavedJsonRef = useRef<string>(
     JSON.stringify(buildInitialValues(session, report, primaryTemplate)),
   );
@@ -277,11 +282,19 @@ export function ReportBuilder({
   const { fields, replace } = useFieldArray({ control, name: "sections" });
 
   useEffect(() => {
-    // Only reset if switching to a genuinely different report (not on in-place saves)
-    if (report?.id !== currentReportIdRef.current) {
-      currentReportIdRef.current = report?.id;
+    const incomingId = report?.id;
+    const prevPropId = propReportIdRef.current;
+    propReportIdRef.current = incomingId;
+
+    // Only reset if the parent explicitly switched to a genuinely different report
+    // and it is NOT merely the same report we just saved/autosaved in-place.
+    if (incomingId !== prevPropId && incomingId !== persistedReportRef.current?.id) {
       persistedReportRef.current = report ?? null;
-      const initial = buildInitialValues(session, report, primaryTemplate);
+      const initial = buildInitialValues(
+        sessionRef.current,
+        report,
+        primaryTemplateRef.current,
+      );
       reset(initial);
       lastSavedJsonRef.current = JSON.stringify(initial);
     } else if (report) {
@@ -291,7 +304,7 @@ export function ReportBuilder({
         ...report,
       };
     }
-  }, [report, reset, session, primaryTemplate]);
+  }, [report, reset]);
 
   const selectedTemplateId = watch("templateUsed");
   const diagnoses = watch("diagnosis");
@@ -352,7 +365,13 @@ export function ReportBuilder({
     values = getValues(),
     notifyParent = true,
     isAutoSave = false,
-  ) => {
+  ): Promise<Report | null> => {
+    // Prevent overlapping saves (e.g. autosave racing with manual Save Draft creating duplicates)
+    if (savingPromiseRef.current) {
+      if (isAutoSave) return null;
+      await savingPromiseRef.current.catch(() => null);
+    }
+
     const payload = { ...values, status };
     const parsed = reportSchema.safeParse(payload);
     if (!parsed.success) {
@@ -371,70 +390,81 @@ export function ReportBuilder({
     // Preserve scroll position so viewport NEVER jumps
     const savedScrollY = typeof window !== "undefined" ? window.scrollY : 0;
 
-    try {
-      const currentReport = persistedReportRef.current;
-      const saved = await saveReport({
-        id: currentReport?.id,
-        createdAt: currentReport?.createdAt,
-        sessionId: session.id,
-        doctorName: parsed.data.doctorName,
-        templateUsed: parsed.data.templateUsed,
-        sections: parsed.data.sections,
-        diagnosis: parsed.data.diagnosis,
-        recommendations: parsed.data.recommendations,
-        followUp: parsed.data.followUp,
-        biopsy: parsed.data.biopsy,
-        biopsyLocation: parsed.data.biopsyLocation,
-        biopsySentTo: parsed.data.biopsySentTo,
-        selectedImages: currentReport?.selectedImages,
-        printMode: currentReport?.printMode,
-        printSelections: currentReport?.printSelections,
-        printedDocuments: currentReport?.printedDocuments,
-        status,
-      });
-
-      persistedReportRef.current = saved;
-      currentReportIdRef.current = saved.id;
-      lastSavedJsonRef.current = JSON.stringify(values);
-
-      // Create / update snapshot in media tab asynchronously without blocking
-      saveReportSnapshot({ patient, session, report: saved, settings }).catch(
-        (err) => {
-          console.error("Snapshot failed:", err);
-        },
-      );
-
-      if (isAutoSave) {
-        // Silent background save: NO TOAST, NO RESET, NO SCROLL JUMP
-        setLastAutoSavedAt(new Date());
-        return saved;
-      }
-
-      if (notifyParent) await onAfterSave?.(saved);
-      toast.success(
-        status === "final"
-          ? "Report finalized successfully."
-          : "Draft saved successfully.",
-      );
-
-      // Restore scroll position as a guarantee against browser layout shifts
-      if (
-        typeof window !== "undefined" &&
-        Math.abs(window.scrollY - savedScrollY) > 5
-      ) {
-        window.scrollTo({
-          top: savedScrollY,
-          behavior: "instant" as ScrollBehavior,
+    const runSave = async (): Promise<Report | null> => {
+      try {
+        const currentReport = persistedReportRef.current;
+        const saved = await saveReport({
+          id: currentReport?.id,
+          createdAt: currentReport?.createdAt,
+          sessionId: session.id,
+          doctorName: parsed.data.doctorName,
+          templateUsed: parsed.data.templateUsed,
+          sections: parsed.data.sections,
+          diagnosis: parsed.data.diagnosis,
+          recommendations: parsed.data.recommendations,
+          followUp: parsed.data.followUp,
+          biopsy: parsed.data.biopsy,
+          biopsyLocation: parsed.data.biopsyLocation,
+          biopsySentTo: parsed.data.biopsySentTo,
+          selectedImages: currentReport?.selectedImages,
+          printMode: currentReport?.printMode,
+          printSelections: currentReport?.printSelections,
+          printedDocuments: currentReport?.printedDocuments,
+          status,
         });
-      }
 
-      return saved;
-    } catch (error) {
-      console.error(error);
-      if (!isAutoSave) {
-        toast.error("Unable to save report.");
+        persistedReportRef.current = saved;
+        lastSavedJsonRef.current = JSON.stringify(values);
+
+        // Create / update snapshot in media tab asynchronously without blocking
+        saveReportSnapshot({ patient, session, report: saved, settings }).catch(
+          (err) => {
+            console.error("Snapshot failed:", err);
+          },
+        );
+
+        if (isAutoSave) {
+          // Silent background save: NO TOAST, NO RESET, NO SCROLL JUMP
+          setLastAutoSavedAt(new Date());
+          return saved;
+        }
+
+        if (notifyParent) await onAfterSave?.(saved);
+        toast.success(
+          status === "final"
+            ? "Report finalized successfully."
+            : "Draft saved successfully.",
+        );
+
+        // Restore scroll position as a guarantee against browser layout shifts
+        if (
+          typeof window !== "undefined" &&
+          Math.abs(window.scrollY - savedScrollY) > 5
+        ) {
+          window.scrollTo({
+            top: savedScrollY,
+            behavior: "instant" as ScrollBehavior,
+          });
+        }
+
+        return saved;
+      } catch (error) {
+        console.error(error);
+        if (!isAutoSave) {
+          toast.error("Unable to save report.");
+        }
+        return null;
       }
-      return null;
+    };
+
+    const promise = runSave();
+    savingPromiseRef.current = promise;
+    try {
+      return await promise;
+    } finally {
+      if (savingPromiseRef.current === promise) {
+        savingPromiseRef.current = null;
+      }
     }
   };
 
