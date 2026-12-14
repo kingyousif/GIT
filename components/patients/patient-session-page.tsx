@@ -6,6 +6,7 @@ import { z } from "zod";
 import { toast } from "sonner";
 import {
   Activity,
+  ArrowRightLeft,
   BookmarkCheck,
   CheckCircle2,
   FileText,
@@ -45,6 +46,7 @@ import { MediaCapturePanel } from "@/components/patients/media-capture-panel";
 import { PrintPreview } from "@/components/patients/print-preview";
 import { ReportBuilder } from "@/components/patients/report-builder";
 import { FreeReportEditor } from "@/components/patients/free-report-editor";
+import { TransferMediaDialog } from "@/components/patients/transfer-media-dialog";
 import { useAppState } from "@/components/app-provider";
 import {
   getJoinedSessionById,
@@ -152,6 +154,9 @@ export function PatientSessionPage() {
   const [selectedPrintReportId, setSelectedPrintReportId] =
     useState<string>("");
   const [selectedPrintMode, setSelectedPrintMode] = useState<PrintMode | undefined>(undefined);
+  const [pageTransferOpen, setPageTransferOpen] = useState(false);
+  const [pageTransferReportIds, setPageTransferReportIds] = useState<string[]>([]);
+  const [mediaTransferTrigger, setMediaTransferTrigger] = useState(0);
 
   const sessionReports = useMemo(() => {
     if (!record?.session?.id) return [];
@@ -316,6 +321,11 @@ export function PatientSessionPage() {
     }
   };
 
+  const canTransferData = !role || role === "doctor" || role === "admin";
+  const hasTransferableContent =
+    media.some((m) => m.type === "image" || m.type === "video") ||
+    sessionReports.length > 0;
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -325,6 +335,24 @@ export function PatientSessionPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={record.session.status} />
+            {canTransferData && (
+              <Button
+                variant="outline"
+                className="border-primary/35 text-primary hover:bg-primary/10"
+                disabled={!hasTransferableContent}
+                onClick={() => {
+                  if (activeTab === "media") {
+                    setMediaTransferTrigger((n) => n + 1);
+                  } else {
+                    setPageTransferReportIds([]);
+                    setPageTransferOpen(true);
+                  }
+                }}
+              >
+                <ArrowRightLeft className="h-4 w-4" />{" "}
+                {t.transfer.transferDataButton}
+              </Button>
+            )}
             <Button
               variant="outline"
               onClick={() => {
@@ -530,7 +558,17 @@ export function PatientSessionPage() {
             patientCode={record.patient.patientCode}
             procedureType={record.session.procedureType}
             scheduledAt={record.session.scheduledAt}
+            sourcePatient={record.patient}
+            sourceSession={record.session}
+            sessionReports={sessionReports}
+            externalTransferTrigger={mediaTransferTrigger}
             onMediaListChange={setMedia}
+            onSessionDataChanged={async () => {
+              await refreshData({ refetch: true });
+            }}
+            onOpenTargetSession={(targetSessionId) =>
+              router.push(`/patients/${targetSessionId}?tab=media`)
+            }
             onOpenPrint={() =>
               router.replace(`/patients/${record.session.id}?tab=print`)
             }
@@ -660,6 +698,19 @@ export function PatientSessionPage() {
                                     className="h-8 px-2 flex items-center gap-1"
                                   >
                                     <Printer className="h-3 w-3" /> Print
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => {
+                                      setPageTransferReportIds([r.id]);
+                                      setPageTransferOpen(true);
+                                    }}
+                                    className="h-8 px-2 flex items-center gap-1 text-primary border-primary/30 hover:bg-primary/10"
+                                    title={t.transfer.moveSingleTitle}
+                                  >
+                                    <ArrowRightLeft className="h-3 w-3" />{" "}
+                                    {t.transfer.transferDataButton}
                                   </Button>
                                   <Button
                                     variant="outline"
@@ -1171,6 +1222,42 @@ export function PatientSessionPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <TransferMediaDialog
+        open={pageTransferOpen}
+        onOpenChange={setPageTransferOpen}
+        sourcePatient={record.patient}
+        sourceSession={record.session}
+        media={media}
+        reports={sessionReports}
+        initialSelectedReportIds={pageTransferReportIds}
+        onTransferred={async ({ result, targetPatient, targetSession }) => {
+          if (
+            selectedPrintReportId &&
+            result.movedReports.some((r) => r.id === selectedPrintReportId)
+          ) {
+            setSelectedPrintReportId("");
+          }
+          const updatedMedia = await getMediaForSessionAsync(record.session.id, {
+            patientName: record.patient.fullName,
+            patientCode: record.patient.patientCode,
+            procedureType: record.session.procedureType,
+            scheduledAt: record.session.scheduledAt,
+          });
+          setMedia(updatedMedia);
+          await refreshData({ refetch: true });
+          toast.success(
+            `${t.transfer.transferSuccessTitle} → ${targetPatient.fullName} (${targetPatient.patientCode})`,
+            {
+              action: {
+                label: t.transfer.openTargetPatient,
+                onClick: () =>
+                  router.push(`/patients/${targetSession.id}?tab=media`),
+              },
+            },
+          );
+        }}
+      />
     </div>
   );
 }

@@ -141,8 +141,11 @@ export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOpti
   // Background auto-upload queue with concurrency = 2
   const uploadQueueRef = useRef<Array<{ media: MediaFile; blob: Blob }>>([]);
   const activeUploadsRef = useRef<number>(0);
+  const inFlightUploadsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const syncedIdsRef = useRef<Set<string>>(new Set());
 
   const markItemSynced = useCallback((mediaId: string, updates?: Partial<MediaFile>) => {
+    syncedIdsRef.current.add(mediaId);
     setCapturedMedia((prev) =>
       prev.map((item) =>
         item.id === mediaId ? { ...item, isSynced: true, ...updates } : item,
@@ -159,7 +162,7 @@ export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOpti
       const { media, blob } = task;
       setAutoUploadingIds((prev) => (prev.includes(media.id) ? prev : [...prev, media.id]));
 
-      uploadMediaBlobToServer(media, blob, mediaContextRef.current, 2)
+      const uploadPromise = uploadMediaBlobToServer(media, blob, mediaContextRef.current, 2)
         .then((result) => {
           if (result.ok) {
             markItemSynced(media.id, {
@@ -178,12 +181,48 @@ export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOpti
           );
         })
         .finally(() => {
+          inFlightUploadsRef.current.delete(media.id);
           activeUploadsRef.current -= 1;
           setAutoUploadingIds((prev) => prev.filter((id) => id !== media.id));
           processUploadQueue();
         });
+
+      inFlightUploadsRef.current.set(media.id, uploadPromise);
     }
   }, [markItemSynced]);
+
+  /**
+   * Cancels queued (not-yet-started) uploads for the given media IDs so they will not
+   * be uploaded to the old session, awaits any currently in-flight uploads for those IDs,
+   * and returns the freshest media snapshot with authoritative `isSynced` flags.
+   */
+  const settleUploadsForTransfer = useCallback(async (mediaIds: string[]): Promise<MediaFile[]> => {
+    const idSet = new Set(mediaIds);
+    uploadQueueRef.current = uploadQueueRef.current.filter((task) => !idSet.has(task.media.id));
+
+    const pending: Promise<void>[] = [];
+    for (const id of idSet) {
+      const p = inFlightUploadsRef.current.get(id);
+      if (p) pending.push(p);
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+
+    return capturedMediaRef.current.map((item) =>
+      syncedIdsRef.current.has(item.id) ? { ...item, isSynced: true } : item,
+    );
+  }, []);
+
+  /**
+   * Immediately remove transferred media from local component state without deleting on server.
+   */
+  const removeTransferredMediaLocally = useCallback((mediaIds: string[]) => {
+    if (mediaIds.length === 0) return;
+    const idSet = new Set(mediaIds);
+    uploadQueueRef.current = uploadQueueRef.current.filter((task) => !idSet.has(task.media.id));
+    setCapturedMedia((prev) => prev.filter((item) => !idSet.has(item.id)));
+  }, []);
 
   const enqueueServerUpload = useCallback(
     (media: MediaFile, blob: Blob) => {
@@ -211,6 +250,7 @@ export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOpti
   }, [sessionId, userId]);
 
   useEffect(() => {
+    syncedIdsRef.current.clear();
     setCapturedMedia([]);
     setServerHasData(false);
   }, [sessionId]);
@@ -758,6 +798,8 @@ export function useVideoCapture(sessionId: string, options?: UseVideoCaptureOpti
     updateMedia,
     deleteMedia,
     markItemSynced,
+    settleUploadsForTransfer,
+    removeTransferredMediaLocally,
     refreshMedia: syncMedia,
     pullFromServer,
     clearLocalMedia,

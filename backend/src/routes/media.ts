@@ -4,8 +4,10 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { config } from '../config.js';
-import { Media } from '../db/models.js';
+import { Media, MediaTransferLog, Patient, Report, Session } from '../db/models.js';
+import { getSessionUser } from '../auth-guard.js';
 
 // ===== Helpers =====
 
@@ -94,14 +96,289 @@ function buildBlobUrl(sessionId: string, mediaId: string): string {
   return `/api/media/blob?sessionId=${encodeURIComponent(sessionId)}&mediaId=${encodeURIComponent(mediaId)}`;
 }
 
+// ===== Transfer Helpers =====
+
+const GENERIC_IMAGE_LABEL_RE = /^Image\s+(\d+)$/i;
+const GENERIC_VIDEO_LABEL_RE = /^Video\s+(\d+)$/i;
+const GENERIC_IMAGE_FILENAME_RE = /^image-(\d+)\.([a-z0-9]+)$/i;
+const GENERIC_VIDEO_FILENAME_RE = /^video-(\d+)\.([a-z0-9]+)$/i;
+
+const transferRequestSchema = z.object({
+  sourceSessionId: z.string().trim().min(1),
+  targetSessionId: z.string().trim().min(1),
+  mediaIds: z.array(z.string().trim().min(1)).default([]),
+  reportIds: z.array(z.string().trim().min(1)).default([]),
+  renumberGenericLabels: z.boolean().optional().default(true),
+  restoreMetadata: z
+    .record(
+      z.string(),
+      z.object({
+        filename: z.string().min(1).optional(),
+        label: z.string().nullable().optional(),
+      }),
+    )
+    .optional(),
+});
+
+function toClientReport(doc: any) {
+  const copy = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
+  copy.id = String(copy._id ?? copy.id);
+  delete copy._id;
+  return copy;
+}
+
+function toClientSession(doc: any) {
+  const copy = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
+  copy.id = String(copy._id ?? copy.id);
+  delete copy._id;
+  return copy;
+}
+
+async function moveFileSafe(src: string, dest: string): Promise<void> {
+  const resolvedSrc = path.resolve(src);
+  const resolvedDest = path.resolve(dest);
+  if (resolvedSrc === resolvedDest) return;
+
+  await fsp.mkdir(path.dirname(resolvedDest), { recursive: true });
+
+  try {
+    await fsp.rename(resolvedSrc, resolvedDest);
+    return;
+  } catch (err: any) {
+    const code = err?.code;
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+      throw err;
+    }
+  }
+
+  // Fallback for cross-device or Windows lock: copy -> verify size -> unlink source
+  const srcStat = await fsp.stat(resolvedSrc);
+  await fsp.copyFile(resolvedSrc, resolvedDest);
+  const destStat = await fsp.stat(resolvedDest);
+  if (destStat.size !== srcStat.size) {
+    await fsp.unlink(resolvedDest).catch(() => {});
+    throw new Error(`Copied file size mismatch for ${path.basename(resolvedSrc)}`);
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await fsp.unlink(resolvedSrc);
+      return;
+    } catch (unlinkErr: any) {
+      if (unlinkErr?.code === 'ENOENT') return;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+      }
+    }
+  }
+}
+
+async function cleanupEmptySessionDirs(fileAbsPath: string): Promise<void> {
+  let current = path.dirname(path.resolve(fileAbsPath));
+  // Walk up at most 2 levels: <sessionFolder>/<subFolder> -> <sessionFolder>
+  for (let depth = 0; depth < 2; depth++) {
+    if (!current.startsWith(MEDIA_ROOT + path.sep) || current === MEDIA_ROOT) break;
+    try {
+      await fsp.rmdir(current);
+      current = path.dirname(current);
+    } catch {
+      break;
+    }
+  }
+}
+
+interface TargetCounters {
+  nextImageIndex: number;
+  nextVideoIndex: number;
+  existingFilenames: Set<string>;
+}
+
+function buildTargetCounters(existingMedia: any[]): TargetCounters {
+  let imageCount = 0;
+  let videoCount = 0;
+  let maxImageNum = 0;
+  let maxVideoNum = 0;
+  const existingFilenames = new Set<string>();
+
+  for (const m of existingMedia) {
+    if (typeof m.filename === 'string' && m.filename) {
+      existingFilenames.add(m.filename.toLowerCase());
+    }
+    if (m.type === 'image') {
+      imageCount += 1;
+      const lbl = typeof m.label === 'string' ? m.label.match(GENERIC_IMAGE_LABEL_RE) : null;
+      if (lbl) maxImageNum = Math.max(maxImageNum, Number(lbl[1]) || 0);
+      const fn = typeof m.filename === 'string' ? m.filename.match(GENERIC_IMAGE_FILENAME_RE) : null;
+      if (fn) maxImageNum = Math.max(maxImageNum, Number(fn[1]) || 0);
+    } else if (m.type === 'video') {
+      videoCount += 1;
+      const lbl = typeof m.label === 'string' ? m.label.match(GENERIC_VIDEO_LABEL_RE) : null;
+      if (lbl) maxVideoNum = Math.max(maxVideoNum, Number(lbl[1]) || 0);
+      const fn = typeof m.filename === 'string' ? m.filename.match(GENERIC_VIDEO_FILENAME_RE) : null;
+      if (fn) maxVideoNum = Math.max(maxVideoNum, Number(fn[1]) || 0);
+    }
+  }
+
+  return {
+    nextImageIndex: Math.max(imageCount, maxImageNum) + 1,
+    nextVideoIndex: Math.max(videoCount, maxVideoNum) + 1,
+    existingFilenames,
+  };
+}
+
+function computeTransferredMediaMeta(
+  item: any,
+  counters: TargetCounters,
+  renumberGenericLabels: boolean,
+  restoreOverride?: { filename?: string; label?: string | null },
+): { filename: string; label: string | undefined } {
+  const originalFilename = String(item.filename || `${item._id}.bin`);
+  const originalLabel: string | undefined = typeof item.label === 'string' ? item.label : undefined;
+
+  if (restoreOverride) {
+    return {
+      filename: restoreOverride.filename ?? originalFilename,
+      label: restoreOverride.label === null ? undefined : (restoreOverride.label ?? originalLabel),
+    };
+  }
+
+  if (!renumberGenericLabels) {
+    return { filename: originalFilename, label: originalLabel };
+  }
+
+  if (item.type === 'image') {
+    const labelIsGeneric = !originalLabel || GENERIC_IMAGE_LABEL_RE.test(originalLabel.trim());
+    const fnMatch = originalFilename.match(GENERIC_IMAGE_FILENAME_RE);
+    const filenameIsGeneric = Boolean(fnMatch);
+    if (!labelIsGeneric && !filenameIsGeneric) {
+      return { filename: originalFilename, label: originalLabel };
+    }
+
+    const ext = fnMatch ? fnMatch[2].toLowerCase() : extForMime(item.mimeType || '', originalFilename);
+    let idx = counters.nextImageIndex;
+    while (counters.existingFilenames.has(`image-${idx}.${ext}`)) {
+      idx += 1;
+    }
+    counters.nextImageIndex = idx + 1;
+    const nextFilename = filenameIsGeneric ? `image-${idx}.${ext}` : originalFilename;
+    counters.existingFilenames.add(nextFilename.toLowerCase());
+    const nextLabel = labelIsGeneric ? `Image ${idx}` : originalLabel;
+    return { filename: nextFilename, label: nextLabel };
+  }
+
+  if (item.type === 'video') {
+    const labelIsGeneric = !originalLabel || GENERIC_VIDEO_LABEL_RE.test(originalLabel.trim());
+    const fnMatch = originalFilename.match(GENERIC_VIDEO_FILENAME_RE);
+    const filenameIsGeneric = Boolean(fnMatch);
+    if (!labelIsGeneric && !filenameIsGeneric) {
+      return { filename: originalFilename, label: originalLabel };
+    }
+
+    const ext = fnMatch ? fnMatch[2].toLowerCase() : extForMime(item.mimeType || '', originalFilename);
+    let idx = counters.nextVideoIndex;
+    while (counters.existingFilenames.has(`video-${idx}.${ext}`)) {
+      idx += 1;
+    }
+    counters.nextVideoIndex = idx + 1;
+    const nextFilename = filenameIsGeneric ? `video-${idx}.${ext}` : originalFilename;
+    counters.existingFilenames.add(nextFilename.toLowerCase());
+    const nextLabel = labelIsGeneric ? `Video ${idx}` : originalLabel;
+    return { filename: nextFilename, label: nextLabel };
+  }
+
+  return { filename: originalFilename, label: originalLabel };
+}
+
+function filterIdsByPredicate(ids: unknown, keep: (id: string) => boolean): { next: string[]; changed: boolean } {
+  if (!Array.isArray(ids)) return { next: [], changed: false };
+  const next = ids.filter((id): id is string => typeof id === 'string' && keep(id));
+  return { next, changed: next.length !== ids.length };
+}
+
+function filterReportMediaRefs(
+  reportDoc: any,
+  keepId: (id: string) => boolean,
+): { changed: boolean; patch: Record<string, unknown> } {
+  let changed = false;
+  const patch: Record<string, unknown> = {};
+
+  if (Array.isArray(reportDoc.selectedImages)) {
+    const res = filterIdsByPredicate(reportDoc.selectedImages, keepId);
+    if (res.changed) {
+      changed = true;
+      patch.selectedImages = res.next;
+    }
+  }
+
+  if (reportDoc.printSelections && typeof reportDoc.printSelections === 'object' && !Array.isArray(reportDoc.printSelections)) {
+    let selChanged = false;
+    const nextSelections: Record<string, string[]> = {};
+    for (const [mode, ids] of Object.entries(reportDoc.printSelections as Record<string, unknown>)) {
+      if (!Array.isArray(ids)) continue;
+      const res = filterIdsByPredicate(ids, keepId);
+      nextSelections[mode] = res.next;
+      if (res.changed) selChanged = true;
+    }
+    if (selChanged) {
+      changed = true;
+      patch.printSelections = nextSelections;
+    }
+  }
+
+  if (Array.isArray(reportDoc.printedDocuments)) {
+    let docsChanged = false;
+    const nextDocs = reportDoc.printedDocuments.map((doc: any) => {
+      if (!doc || !Array.isArray(doc.selectedImages)) return doc;
+      const res = filterIdsByPredicate(doc.selectedImages, keepId);
+      if (!res.changed) return doc;
+      docsChanged = true;
+      return { ...doc, selectedImages: res.next };
+    });
+    if (docsChanged) {
+      changed = true;
+      patch.printedDocuments = nextDocs;
+    }
+  }
+
+  return { changed, patch };
+}
+
 // ===== Routes =====
 
 export async function mediaRoutes(app: FastifyInstance) {
   // GET /api/media?sessionId=xxx — list media for a session (fast streaming blob URLs!)
   // GET /api/media?sessionId=xxx&check=true — lightweight check (returns count only)
+  // GET /api/media?counts=true — lightweight per-session media counts (for transfer target ranking)
   // GET /api/media?all=true — all media grouped by session (for backup export)
   app.get('/api/media', async (request, reply) => {
-    const { sessionId, all, check } = request.query as { sessionId?: string; all?: string; check?: string };
+    const { sessionId, all, check, counts } = request.query as {
+      sessionId?: string;
+      all?: string;
+      check?: string;
+      counts?: string;
+    };
+
+    if (counts === 'true') {
+      const rows = await Media.aggregate([
+        {
+          $group: {
+            _id: '$sessionId',
+            images: { $sum: { $cond: [{ $eq: ['$type', 'image'] }, 1, 0] } },
+            videos: { $sum: { $cond: [{ $eq: ['$type', 'video'] }, 1, 0] } },
+            reports: { $sum: { $cond: [{ $eq: ['$type', 'report'] }, 1, 0] } },
+          },
+        },
+      ]);
+      const result: Record<string, { images: number; videos: number; reports: number; total: number }> = {};
+      for (const row of rows) {
+        if (!row?._id) continue;
+        const images = Number(row.images || 0);
+        const videos = Number(row.videos || 0);
+        const reports = Number(row.reports || 0);
+        result[String(row._id)] = { images, videos, reports, total: images + videos };
+      }
+      return result;
+    }
 
     if (check === 'true' && sessionId) {
       const count = await Media.countDocuments({ sessionId });
@@ -457,5 +734,430 @@ export async function mediaRoutes(app: FastifyInstance) {
     reply.header('Content-Type', mimeType);
     reply.header('Content-Length', stat.size);
     return reply.send(fs.createReadStream(filePath));
+  });
+
+  // POST /api/media/transfer — safely move selected media (and optionally reports) between patient sessions
+  app.post('/api/media/transfer', async (request, reply) => {
+    const user = getSessionUser(request);
+    if (!user || (user.role !== 'doctor' && user.role !== 'admin')) {
+      return reply.status(403).send({ error: 'Only doctors and administrators can transfer patient data.' });
+    }
+
+    const parsed = transferRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: 'Invalid transfer request payload.',
+        details: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      });
+    }
+
+    const {
+      sourceSessionId,
+      targetSessionId,
+      renumberGenericLabels,
+      restoreMetadata,
+    } = parsed.data;
+    const uniqueMediaIds = Array.from(new Set(parsed.data.mediaIds));
+    const uniqueReportIds = Array.from(new Set(parsed.data.reportIds));
+
+    if (sourceSessionId === targetSessionId) {
+      return reply.status(400).send({ error: 'Source and target sessions must be different.' });
+    }
+    if (uniqueMediaIds.length === 0 && uniqueReportIds.length === 0) {
+      return reply.status(400).send({ error: 'Select at least one media item or report to transfer.' });
+    }
+
+    const [sourceSession, targetSession] = await Promise.all([
+      Session.findById(sourceSessionId).lean(),
+      Session.findById(targetSessionId).lean(),
+    ]);
+    if (!sourceSession) {
+      return reply.status(404).send({ error: 'Source session not found.' });
+    }
+    if (!targetSession) {
+      return reply.status(404).send({ error: 'Target session not found.' });
+    }
+
+    const [sourcePatient, targetPatient] = await Promise.all([
+      Patient.findById((sourceSession as any).patientId).lean(),
+      Patient.findById((targetSession as any).patientId).lean(),
+    ]);
+    if (!sourcePatient) {
+      return reply.status(404).send({ error: 'Source patient not found.' });
+    }
+    if (!targetPatient) {
+      return reply.status(404).send({ error: 'Target patient not found.' });
+    }
+
+    // Fetch requested media (images & videos only) and reports belonging strictly to sourceSessionId
+    const [mediaDocs, reportDocs, existingTargetMedia, remainingSourceReports] = await Promise.all([
+      uniqueMediaIds.length > 0
+        ? Media.find({
+            _id: { $in: uniqueMediaIds },
+            sessionId: sourceSessionId,
+            type: { $in: ['image', 'video'] },
+          })
+            .sort({ capturedAt: 1 })
+            .lean()
+        : Promise.resolve([] as any[]),
+      uniqueReportIds.length > 0
+        ? Report.find({ _id: { $in: uniqueReportIds }, sessionId: sourceSessionId }).lean()
+        : Promise.resolve([] as any[]),
+      Media.find({ sessionId: targetSessionId, type: { $in: ['image', 'video'] } }).lean(),
+      Report.find({ sessionId: sourceSessionId, _id: { $nin: uniqueReportIds } }).lean(),
+    ]);
+
+    const foundMediaIdSet = new Set(mediaDocs.map((m: any) => String(m._id)));
+    const notFoundMediaIds = uniqueMediaIds.filter((id) => !foundMediaIdSet.has(id));
+
+    if (mediaDocs.length === 0 && reportDocs.length === 0) {
+      return reply.status(404).send({
+        error: 'None of the selected items were found on the server in the source session.',
+        notFoundMediaIds,
+      });
+    }
+
+    // Build authoritative target folder path from MongoDB target patient + target session
+    const targetFolder = await getSessionFolder(targetSessionId, {
+      patientName: (targetPatient as any).fullName,
+      patientCode: (targetPatient as any).patientCode,
+      scheduledAt: (targetSession as any).scheduledAt,
+      procedureType: (targetSession as any).procedureType,
+    });
+
+    const counters = buildTargetCounters(existingTargetMedia);
+
+    // Pre-plan & pre-validate all disk moves before mutating anything
+    interface PlannedMediaMove {
+      doc: any;
+      mediaId: string;
+      oldAbsPath: string;
+      newAbsPath: string;
+      oldStoragePath: string;
+      newStoragePath: string;
+      oldFilename: string;
+      oldLabel?: string;
+      nextFilename: string;
+      nextLabel?: string;
+      needsDiskMove: boolean;
+    }
+
+    const plannedMoves: PlannedMediaMove[] = [];
+    for (const doc of mediaDocs as any[]) {
+      const mediaId = String(doc._id);
+      const oldAbsPath = resolveSafeMediaPath(doc.storagePath);
+      if (!oldAbsPath) {
+        return reply.status(400).send({ error: `Invalid storage path for media ${mediaId}.` });
+      }
+      const sub = getSubfolder(doc.type);
+      const rawExt = path.extname(doc.storagePath).slice(1).toLowerCase().replace(/[^a-z0-9]/g, '');
+      const ext = rawExt || extForMime(doc.mimeType || '', doc.filename);
+      const newStoragePath = path.join(targetFolder, sub, `${mediaId}.${ext}`);
+      const newAbsPath = resolveSafeMediaPath(newStoragePath);
+      if (!newAbsPath) {
+        return reply.status(400).send({ error: `Invalid target storage path for media ${mediaId}.` });
+      }
+
+      const oldExists = fs.existsSync(oldAbsPath);
+      const newExists = fs.existsSync(newAbsPath);
+      if (!oldExists && !newExists) {
+        return reply.status(409).send({
+          error: `Source file missing on disk for "${doc.label || doc.filename}". Transfer aborted to prevent data corruption.`,
+        });
+      }
+
+      const nextMeta = computeTransferredMediaMeta(
+        doc,
+        counters,
+        renumberGenericLabels,
+        restoreMetadata?.[mediaId],
+      );
+
+      plannedMoves.push({
+        doc,
+        mediaId,
+        oldAbsPath,
+        newAbsPath,
+        oldStoragePath: doc.storagePath,
+        newStoragePath,
+        oldFilename: doc.filename,
+        oldLabel: doc.label,
+        nextFilename: nextMeta.filename,
+        nextLabel: nextMeta.label,
+        needsDiskMove: oldExists && path.resolve(oldAbsPath) !== path.resolve(newAbsPath),
+      });
+    }
+
+    // Phase 1: Move files on disk with full rollback tracking
+    const movedOnDisk: PlannedMediaMove[] = [];
+    try {
+      for (const plan of plannedMoves) {
+        if (plan.needsDiskMove) {
+          await moveFileSafe(plan.oldAbsPath, plan.newAbsPath);
+          movedOnDisk.push(plan);
+        }
+      }
+    } catch (diskErr: any) {
+      app.log.error({ err: diskErr }, 'Disk move failed during media transfer; rolling back moved files');
+      for (const moved of [...movedOnDisk].reverse()) {
+        await moveFileSafe(moved.newAbsPath, moved.oldAbsPath).catch((rbErr) => {
+          app.log.error({ err: rbErr, mediaId: moved.mediaId }, 'Rollback disk move failed');
+        });
+      }
+      return reply.status(500).send({
+        error: `Failed to move media files on server disk: ${diskErr?.message || 'unknown error'}`,
+      });
+    }
+
+    // Phase 2: Update MongoDB records with full compensating rollback on error
+    const updatedMediaRollbacks: PlannedMediaMove[] = [];
+    const sourceReportRollbacks: any[] = [];
+    const movedReportRollbacks: any[] = [];
+    let updatedTargetSessionDoc: any = null;
+    const movedMediaIdSet = new Set(plannedMoves.map((p) => p.mediaId));
+    const nowIso = new Date().toISOString();
+
+    try {
+      // 2a. Update Media collection documents
+      for (const plan of plannedMoves) {
+        const updatePayload: Record<string, unknown> = {
+          sessionId: targetSessionId,
+          storagePath: plan.newStoragePath,
+          filename: plan.nextFilename,
+        };
+        const unsetPayload: Record<string, unknown> = {};
+        if (plan.nextLabel !== undefined) {
+          updatePayload.label = plan.nextLabel;
+        } else {
+          unsetPayload.label = '';
+        }
+
+        const mongoOp: Record<string, unknown> = { $set: updatePayload };
+        if (Object.keys(unsetPayload).length > 0) {
+          mongoOp.$unset = unsetPayload;
+        }
+
+        await Media.updateOne({ _id: plan.mediaId, sessionId: sourceSessionId }, mongoOp);
+        updatedMediaRollbacks.push(plan);
+      }
+
+      // 2b. Prune moved media IDs from reports staying in sourceSessionId
+      const updatedSourceReports: any[] = [];
+      if (movedMediaIdSet.size > 0) {
+        for (const srcReport of remainingSourceReports as any[]) {
+          const { changed, patch } = filterReportMediaRefs(srcReport, (id) => !movedMediaIdSet.has(id));
+          if (changed) {
+            sourceReportRollbacks.push(srcReport);
+            const updatedDoc = await Report.findByIdAndUpdate(
+              srcReport._id,
+              { $set: { ...patch, updatedAt: nowIso } },
+              { new: true },
+            ).lean();
+            if (updatedDoc) updatedSourceReports.push(toClientReport(updatedDoc));
+          }
+        }
+      }
+
+      // 2c. Move selected Report documents to targetSessionId
+      const movedReports: any[] = [];
+      const deletedSnapshotIds: string[] = [];
+      const allowedTargetMediaIds = new Set<string>([
+        ...(existingTargetMedia as any[]).map((m) => String(m._id)),
+        ...plannedMoves.map((p) => p.mediaId),
+      ]);
+
+      for (const rep of reportDocs as any[]) {
+        movedReportRollbacks.push(rep);
+        const { patch } = filterReportMediaRefs(rep, (id) => allowedTargetMediaIds.has(id));
+        const updatedReport = await Report.findByIdAndUpdate(
+          rep._id,
+          {
+            $set: {
+              ...patch,
+              sessionId: targetSessionId,
+              updatedAt: nowIso,
+            },
+          },
+          { new: true },
+        ).lean();
+        if (updatedReport) {
+          movedReports.push(toClientReport(updatedReport));
+        }
+      }
+
+      // 2d. Update target session summary if a finalized report was moved or target findings are empty
+      const snapshotPathsToUnlink: string[] = [];
+      if (movedReports.length > 0) {
+        const finalMoved = movedReports.find((r) => r.status === 'final');
+        const firstMoved = finalMoved || movedReports[0];
+        const sessionPatch: Record<string, unknown> = {};
+        const findingContent = firstMoved?.sections?.find((s: any) =>
+          typeof s?.title === 'string' && s.title.toLowerCase().includes('finding'),
+        )?.content;
+        if (findingContent && !(targetSession as any).findings) {
+          sessionPatch.findings = findingContent;
+        }
+        if (finalMoved && (targetSession as any).status !== 'completed') {
+          sessionPatch.status = 'completed';
+          if (!(targetSession as any).completedAt) {
+            sessionPatch.completedAt = nowIso;
+          }
+        }
+        if (Object.keys(sessionPatch).length > 0) {
+          const updatedTarget = await Session.findByIdAndUpdate(
+            targetSessionId,
+            { $set: sessionPatch },
+            { new: true },
+          ).lean();
+          if (updatedTarget) {
+            updatedTargetSessionDoc = toClientSession(updatedTarget);
+          }
+        }
+
+        // Remove old HTML report snapshot DB rows in sourceSessionId for moved reports
+        // (disk unlink happens in Phase 3 after DB commit; client regenerates fresh snapshots for target patient)
+        const movedReportIdList = movedReports.map((r) => r.id);
+        const oldSnapshots = await Media.find({
+          sessionId: sourceSessionId,
+          type: 'report',
+          reportId: { $in: movedReportIdList },
+        }).lean();
+
+        for (const snap of oldSnapshots as any[]) {
+          const snapId = String(snap._id);
+          deletedSnapshotIds.push(snapId);
+          const snapAbs = resolveSafeMediaPath(snap.storagePath);
+          await Media.findByIdAndDelete(snapId);
+          if (snapAbs) snapshotPathsToUnlink.push(snapAbs);
+        }
+      }
+
+      // Phase 3: Clean up old snapshot files, now-empty source directories & record clinical audit log
+      for (const snapAbs of snapshotPathsToUnlink) {
+        await fsp.unlink(snapAbs).catch(() => {});
+        await cleanupEmptySessionDirs(snapAbs);
+      }
+      for (const moved of movedOnDisk) {
+        await cleanupEmptySessionDirs(moved.oldAbsPath);
+      }
+
+      const transferId = randomUUID();
+      await MediaTransferLog.create({
+        _id: transferId,
+        sourceSessionId,
+        targetSessionId,
+        sourcePatientId: String((sourcePatient as any)._id),
+        targetPatientId: String((targetPatient as any)._id),
+        mediaIds: plannedMoves.map((p) => p.mediaId),
+        reportIds: movedReports.map((r) => r.id),
+        performedBy: user.id,
+        performedByName: user.displayName || user.username,
+        transferredAt: nowIso,
+      }).catch((logErr) => {
+        app.log.warn({ err: logErr }, 'Transfer succeeded, but audit log insert failed');
+      });
+
+      app.log.info(
+        {
+          transferId,
+          performedBy: user.username,
+          sourceSessionId,
+          targetSessionId,
+          mediaCount: plannedMoves.length,
+          reportCount: movedReports.length,
+        },
+        'Transferred patient session data',
+      );
+
+      const previousMetadata: Record<string, { filename: string; label: string | null }> = {};
+      const movedMedia = plannedMoves.map((plan) => {
+        previousMetadata[plan.mediaId] = {
+          filename: plan.oldFilename,
+          label: plan.oldLabel ?? null,
+        };
+        return {
+          id: plan.mediaId,
+          sessionId: targetSessionId,
+          type: plan.doc.type,
+          filename: plan.nextFilename,
+          capturedAt: plan.doc.capturedAt,
+          source: plan.doc.source,
+          label: plan.nextLabel,
+          annotations: plan.doc.annotations,
+          reportId: plan.doc.reportId,
+          mimeType: plan.doc.mimeType,
+          size: plan.doc.size || 0,
+          dataUrl: buildBlobUrl(targetSessionId, plan.mediaId),
+          isSynced: true,
+        };
+      });
+
+      return {
+        success: true,
+        transferId,
+        sourceSessionId,
+        targetSessionId,
+        movedMedia,
+        previousMetadata,
+        movedReports,
+        updatedSourceReports,
+        updatedTargetSession: updatedTargetSessionDoc,
+        deletedSnapshotIds,
+        notFoundMediaIds,
+        targetCounters: {
+          nextImageIndex: counters.nextImageIndex,
+          nextVideoIndex: counters.nextVideoIndex,
+        },
+      };
+    } catch (dbErr: any) {
+      app.log.error({ err: dbErr }, 'Database update failed during transfer; rolling back DB and disk');
+
+      // Rollback Media DB updates
+      for (const plan of [...updatedMediaRollbacks].reverse()) {
+        const restoreOp: Record<string, unknown> = {
+          $set: {
+            sessionId: sourceSessionId,
+            storagePath: plan.oldStoragePath,
+            filename: plan.oldFilename,
+            ...(plan.oldLabel !== undefined ? { label: plan.oldLabel } : {}),
+          },
+          ...(plan.oldLabel === undefined ? { $unset: { label: '' } } : {}),
+        };
+        await Media.updateOne({ _id: plan.mediaId }, restoreOp).catch(() => {});
+      }
+
+      // Rollback remaining source reports
+      for (const orig of sourceReportRollbacks) {
+        await Report.replaceOne({ _id: orig._id }, orig).catch(() => {});
+      }
+
+      // Rollback moved reports
+      for (const orig of movedReportRollbacks) {
+        await Report.replaceOne({ _id: orig._id }, orig).catch(() => {});
+      }
+
+      // Rollback disk moves
+      for (const moved of [...movedOnDisk].reverse()) {
+        await moveFileSafe(moved.newAbsPath, moved.oldAbsPath).catch(() => {});
+      }
+
+      return reply.status(500).send({
+        error: `Transfer failed and was rolled back safely: ${dbErr?.message || 'unknown error'}`,
+      });
+    }
+  });
+
+  // GET /api/media/transfer/history?sessionId=xxx — recent transfer audit logs
+  app.get('/api/media/transfer/history', async (request) => {
+    const { sessionId } = request.query as { sessionId?: string };
+    const filter = sessionId
+      ? { $or: [{ sourceSessionId: sessionId }, { targetSessionId: sessionId }] }
+      : {};
+    const docs = await MediaTransferLog.find(filter).sort({ transferredAt: -1 }).limit(50).lean();
+    return docs.map((d: any) => ({
+      ...d,
+      id: String(d._id),
+      _id: undefined,
+    }));
   });
 }

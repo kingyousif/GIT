@@ -3,15 +3,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownAZ,
+  ArrowRightLeft,
   ArrowUpAZ,
   Camera,
+  Check,
   CheckCircle2,
+  CheckSquare,
   Cloud,
   CloudDownload,
   CloudUpload,
   Columns2,
   Crop,
   Download,
+  ExternalLink,
   Eye,
   FileText,
   HardDrive,
@@ -25,7 +29,9 @@ import {
   RefreshCcw,
   Square,
   Trash2,
+  Undo2,
   Upload,
+  User,
   Video,
   X,
 } from "lucide-react";
@@ -55,7 +61,12 @@ import {
 import { EmptyState } from "@/components/shared/empty-state";
 import { CropSettingsDialog } from "@/components/patients/crop-settings-dialog";
 import { MediaLabelEditor } from "@/components/patients/media-label-editor";
-import { MediaFile } from "@/lib/types";
+import { TransferMediaDialog } from "@/components/patients/transfer-media-dialog";
+import {
+  executeUndoTransfer,
+  type UndoTransferPayload,
+} from "@/lib/media-transfer";
+import type { MediaFile, Patient, ProcedureSession, Report } from "@/lib/types";
 import { cn, formatDateTime } from "@/lib/utils";
 import { convertWebmToMp4 } from "@/lib/convert-video";
 import { saveCropConfig, computeCropRect, type CropConfig } from "@/lib/crop-config";
@@ -76,21 +87,33 @@ export function MediaCapturePanel({
   patientCode,
   procedureType,
   scheduledAt,
+  sourcePatient,
+  sourceSession,
+  sessionReports = [],
   onMediaChanged,
   onMediaListChange,
+  onSessionDataChanged,
   onOpenPrint,
+  onOpenTargetSession,
+  externalTransferTrigger,
 }: {
   sessionId: string;
   patientName?: string;
   patientCode?: string;
   procedureType?: string;
   scheduledAt?: string;
+  sourcePatient?: Patient;
+  sourceSession?: ProcedureSession;
+  sessionReports?: Report[];
   onMediaChanged?: () => void;
   onMediaListChange?: (items: MediaFile[]) => void;
+  onSessionDataChanged?: () => void | Promise<void>;
   onOpenPrint?: () => void;
+  onOpenTargetSession?: (targetSessionId: string) => void;
+  externalTransferTrigger?: number;
 }) {
   const { t, dir } = useLocale();
-  const { currentUser } = useAppState();
+  const { currentUser, settings } = useAppState();
   const [layout, setLayout] = useState<"split" | "stacked">("split");
   const [splitPercent, setSplitPercent] = useState(55);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -122,6 +145,9 @@ export function MediaCapturePanel({
     updateMedia,
     deleteMedia,
     markItemSynced,
+    settleUploadsForTransfer,
+    removeTransferredMediaLocally,
+    refreshMedia,
     pullFromServer,
     clearLocalMedia,
     cropConfig,
@@ -159,6 +185,112 @@ export function MediaCapturePanel({
     "contain",
   );
   const [cropDialogOpen, setCropDialogOpen] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedForTransferIds, setSelectedForTransferIds] = useState<string[]>([]);
+  const [transferDialogOpen, setTransferDialogOpen] = useState(false);
+  const [transferPreselectedIds, setTransferPreselectedIds] = useState<string[]>([]);
+  const [isUndoingTransfer, setIsUndoingTransfer] = useState(false);
+  const [lastTransferBanner, setLastTransferBanner] = useState<{
+    targetPatientName: string;
+    targetPatientCode: string;
+    targetSessionId: string;
+    movedImageCount: number;
+    movedVideoCount: number;
+    movedReportCount: number;
+    undoPayload: UndoTransferPayload | null;
+  } | null>(null);
+
+  const transferableMedia = useMemo(
+    () => capturedMedia.filter((m) => m.type === "image" || m.type === "video"),
+    [capturedMedia],
+  );
+  const selectedTransferSet = useMemo(
+    () => new Set(selectedForTransferIds),
+    [selectedForTransferIds],
+  );
+  const canTransferHere = Boolean(sourcePatient && sourceSession);
+
+  // Keep selection pruned if items are deleted or moved
+  useEffect(() => {
+    const validIds = new Set(transferableMedia.map((m) => m.id));
+    setSelectedForTransferIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [transferableMedia]);
+
+  const toggleSelectForTransfer = useCallback((mediaId: string) => {
+    setSelectedForTransferIds((prev) =>
+      prev.includes(mediaId) ? prev.filter((id) => id !== mediaId) : [...prev, mediaId],
+    );
+  }, []);
+
+  const openTransferDialog = useCallback(
+    (preselected?: string[]) => {
+      if (!canTransferHere) return;
+      if (isRecording) {
+        toast.warning(t.transfer.stopRecordingFirst);
+        return;
+      }
+      if (progress.isUploading) {
+        toast.warning(t.transfer.waitForUploadFirst);
+        return;
+      }
+      setTransferPreselectedIds(preselected ?? selectedForTransferIds);
+      setTransferDialogOpen(true);
+    },
+    [
+      canTransferHere,
+      isRecording,
+      progress.isUploading,
+      selectedForTransferIds,
+      t.transfer.stopRecordingFirst,
+      t.transfer.waitForUploadFirst,
+    ],
+  );
+
+  const openTransferDialogRef = useRef(openTransferDialog);
+  openTransferDialogRef.current = openTransferDialog;
+  const lastExternalTriggerRef = useRef<number | undefined>(externalTransferTrigger);
+  useEffect(() => {
+    if (
+      externalTransferTrigger !== undefined &&
+      externalTransferTrigger > 0 &&
+      externalTransferTrigger !== lastExternalTriggerRef.current
+    ) {
+      lastExternalTriggerRef.current = externalTransferTrigger;
+      openTransferDialogRef.current();
+    }
+  }, [externalTransferTrigger]);
+
+  const handleUndoTransfer = useCallback(async () => {
+    if (!lastTransferBanner?.undoPayload || isUndoingTransfer) return;
+    setIsUndoingTransfer(true);
+    try {
+      const undoRes = await executeUndoTransfer(lastTransferBanner.undoPayload, settings);
+      if (undoRes.movedMediaIds.length > 0 || undoRes.movedReports.length > 0) {
+        await refreshMedia();
+        await onSessionDataChanged?.();
+        setLastTransferBanner(null);
+        toast.success(t.transfer.undoSuccess);
+      } else {
+        toast.error(undoRes.error || t.transfer.undoFailed);
+      }
+    } catch (err) {
+      console.error("Undo transfer error:", err);
+      toast.error(t.transfer.undoFailed);
+    } finally {
+      setIsUndoingTransfer(false);
+    }
+  }, [
+    lastTransferBanner,
+    isUndoingTransfer,
+    settings,
+    refreshMedia,
+    onSessionDataChanged,
+    t.transfer.undoSuccess,
+    t.transfer.undoFailed,
+  ]);
 
   const allUploadingIds = useMemo(
     () => new Set([...uploadingIds, ...autoUploadingIds]),
@@ -451,7 +583,7 @@ export function MediaCapturePanel({
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ignore modified key combos (Ctrl+A, Ctrl+C, Cmd+C, etc.) or open dialogs
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (previewMedia || reportPreview || cropDialogOpen || deleteTarget) return;
+      if (previewMedia || reportPreview || cropDialogOpen || deleteTarget || transferDialogOpen) return;
 
       const target = e.target as HTMLElement;
       const tag = target?.tagName;
@@ -489,6 +621,7 @@ export function MediaCapturePanel({
     reportPreview,
     cropDialogOpen,
     deleteTarget,
+    transferDialogOpen,
   ]);
 
   return (
@@ -596,10 +729,48 @@ export function MediaCapturePanel({
               Syncing {autoUploadingIds.length} to server...
             </span>
           )}
+
+          {/* Active patient reminder pill to help prevent wrong-patient captures */}
+          {patientName && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-card-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-foreground">
+              <User className="h-3 w-3 text-primary shrink-0" />
+              <span className="text-muted-foreground hidden sm:inline">
+                {t.transfer.capturingFor}:
+              </span>
+              <span className="font-semibold truncate max-w-[180px]">{patientName}</span>
+              {patientCode ? (
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  ({patientCode})
+                </span>
+              ) : null}
+            </span>
+          )}
         </div>
 
-        {/* Add Media & Sync Action Buttons */}
-        <div className="flex items-center gap-2">
+        {/* Add Media, Transfer & Sync Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2">
+          {canTransferHere && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs font-medium border-primary/35 text-primary hover:bg-primary/10"
+              onClick={() => openTransferDialog()}
+              disabled={
+                isBusy ||
+                isRecording ||
+                progress.isUploading ||
+                (transferableMedia.length === 0 && sessionReports.length === 0)
+              }
+              title={
+                isRecording
+                  ? t.transfer.stopRecordingFirst
+                  : t.transfer.dialogDescription
+              }
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              <span>{t.transfer.buttonLabel}</span>
+            </Button>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -623,6 +794,78 @@ export function MediaCapturePanel({
           </Button>
         </div>
       </div>
+
+      {/* Post-transfer confirmation & instant Undo banner */}
+      {lastTransferBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-sm shadow-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <div className="min-w-0 text-xs sm:text-sm">
+              <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                {t.transfer.transferSuccessTitle}:
+              </span>{" "}
+              <span className="text-foreground">
+                {[
+                  lastTransferBanner.movedImageCount > 0
+                    ? `${lastTransferBanner.movedImageCount} ${t.transfer.imagesUnit}`
+                    : "",
+                  lastTransferBanner.movedVideoCount > 0
+                    ? `${lastTransferBanner.movedVideoCount} ${t.transfer.videosUnit}`
+                    : "",
+                  lastTransferBanner.movedReportCount > 0
+                    ? `${lastTransferBanner.movedReportCount} ${t.transfer.reportsUnit}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}{" "}
+                → <strong>{lastTransferBanner.targetPatientName}</strong>{" "}
+                <span className="font-mono text-xs text-muted-foreground">
+                  ({lastTransferBanner.targetPatientCode})
+                </span>
+              </span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenTargetSession && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 text-xs bg-card"
+                onClick={() => onOpenTargetSession(lastTransferBanner.targetSessionId)}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {t.transfer.openTargetPatient}
+              </Button>
+            )}
+            {lastTransferBanner.undoPayload && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={isUndoingTransfer}
+                className="h-7 gap-1.5 text-xs border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-500/15"
+                onClick={handleUndoTransfer}
+              >
+                {isUndoingTransfer ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Undo2 className="h-3.5 w-3.5" />
+                )}
+                {isUndoingTransfer ? t.transfer.undoing : t.transfer.undoTransfer}
+              </Button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLastTransferBanner(null)}
+              className="rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+              aria-label={t.common.close}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {layout === "split" ? (
         /* ===== SPLIT VIEW ===== */
@@ -776,6 +1019,22 @@ export function MediaCapturePanel({
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {canTransferHere && transferableMedia.length > 0 && (
+                    <Button
+                      variant={selectMode ? "default" : "outline"}
+                      size="sm"
+                      onClick={() => {
+                        setSelectMode((prev) => {
+                          if (prev) setSelectedForTransferIds([]);
+                          return !prev;
+                        });
+                      }}
+                      className="gap-1 text-xs h-8"
+                    >
+                      <CheckSquare className="h-3.5 w-3.5" />
+                      <span>{selectMode ? t.transfer.exitSelectMode : t.transfer.selectMode}</span>
+                    </Button>
+                  )}
                   <Button
                     variant="default"
                     size="sm"
@@ -819,6 +1078,50 @@ export function MediaCapturePanel({
                   </Button>
                 </div>
               </div>
+
+              {canTransferHere && (selectMode || selectedForTransferIds.length > 0) && transferableMedia.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/8 px-3 py-2 text-xs">
+                  <span className="font-semibold text-primary">
+                    {selectedForTransferIds.length} / {transferableMedia.length} {t.transfer.selectedCount}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-xs bg-card"
+                      onClick={() =>
+                        setSelectedForTransferIds(transferableMedia.map((m) => m.id))
+                      }
+                    >
+                      {t.transfer.selectAll}
+                    </Button>
+                    {selectedForTransferIds.length > 0 && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setSelectedForTransferIds([])}
+                      >
+                        {t.transfer.clearSelection}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-7 gap-1 px-2.5 text-xs"
+                      disabled={selectedForTransferIds.length === 0 || isRecording || progress.isUploading}
+                      onClick={() => openTransferDialog(selectedForTransferIds)}
+                    >
+                      <ArrowRightLeft className="h-3.5 w-3.5" />
+                      <span>
+                        {t.transfer.transferSelected} ({selectedForTransferIds.length})
+                      </span>
+                    </Button>
+                  </div>
+                </div>
+              )}
 
               {progress.isUploading && (
                 <div className="rounded-xl border border-card-border bg-muted p-2.5 text-xs shadow-xs">
@@ -870,20 +1173,31 @@ export function MediaCapturePanel({
                 </div>
               ) : (
                 <div className="grid gap-3 grid-cols-2">
-                  {sortedMedia.map((item) => (
+                  {sortedMedia.map((item) => {
+                    const isTransferable = item.type === "image" || item.type === "video";
+                    const isPicked = isTransferable && selectedTransferSet.has(item.id);
+                    return (
                     <div
                       key={item.id}
-                      className="group relative overflow-hidden rounded-xl border border-card-border bg-card shadow-xs transition hover:shadow-md hover:border-primary/40"
+                      className={cn(
+                        "group relative overflow-hidden rounded-xl border bg-card shadow-xs transition hover:shadow-md",
+                        isPicked
+                          ? "border-primary ring-2 ring-primary/35"
+                          : "border-card-border hover:border-primary/40",
+                      )}
                     >
                       {/* Thumbnail button */}
                       <button
                         type="button"
                         className="relative block w-full text-left"
-                        onClick={() =>
-                          item.type === "report"
-                            ? setReportPreview(item)
-                            : setPreviewMedia(item)
-                        }
+                        onClick={() => {
+                          if (selectMode && isTransferable) {
+                            toggleSelectForTransfer(item.id);
+                            return;
+                          }
+                          if (item.type === "report") setReportPreview(item);
+                          else setPreviewMedia(item);
+                        }}
                       >
                         <div className="aspect-video overflow-hidden bg-muted relative">
                           {item.type === "image" ? (
@@ -908,6 +1222,24 @@ export function MediaCapturePanel({
                           ) : (
                             <div className="flex h-full w-full items-center justify-center bg-primary/5 text-primary">
                               <FileText className="h-6 w-6" />
+                            </div>
+                          )}
+
+                          {/* Multi-select checkbox overlay */}
+                          {canTransferHere && isTransferable && (selectMode || isPicked) && (
+                            <div
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSelectForTransfer(item.id);
+                              }}
+                              className={cn(
+                                "absolute bottom-1.5 start-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-md border text-white shadow-sm transition",
+                                isPicked
+                                  ? "border-primary bg-primary"
+                                  : "border-white/90 bg-black/55 hover:bg-black/75",
+                              )}
+                            >
+                              {isPicked && <Check className="h-3.5 w-3.5 stroke-[3]" />}
                             </div>
                           )}
 
@@ -987,6 +1319,18 @@ export function MediaCapturePanel({
                               )}
                             </Button>
                           )}
+                          {canTransferHere && isTransferable && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-6 w-6 text-muted-foreground hover:text-primary"
+                              onClick={() => openTransferDialog([item.id])}
+                              disabled={isRecording || progress.isUploading}
+                              title={t.transfer.moveSingleTitle}
+                            >
+                              <ArrowRightLeft className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="icon"
@@ -1017,7 +1361,8 @@ export function MediaCapturePanel({
                         </div>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
               <div ref={splitMediaEndRef} className="h-2 w-full" />
@@ -1193,6 +1538,22 @@ export function MediaCapturePanel({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {canTransferHere && transferableMedia.length > 0 && (
+                  <Button
+                    variant={selectMode ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => {
+                      setSelectMode((prev) => {
+                        if (prev) setSelectedForTransferIds([]);
+                        return !prev;
+                      });
+                    }}
+                    className="gap-1.5 text-xs h-8"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    <span>{selectMode ? t.transfer.exitSelectMode : t.transfer.selectMode}</span>
+                  </Button>
+                )}
                 <Button
                   variant="default"
                   size="sm"
@@ -1314,6 +1675,50 @@ export function MediaCapturePanel({
                     </Button>
                   </div>
 
+                  {canTransferHere && (selectMode || selectedForTransferIds.length > 0) && transferableMedia.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/8 px-3 py-2 text-xs">
+                      <span className="font-semibold text-primary">
+                        {selectedForTransferIds.length} / {transferableMedia.length} {t.transfer.selectedCount}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2.5 text-xs bg-card"
+                          onClick={() =>
+                            setSelectedForTransferIds(transferableMedia.map((m) => m.id))
+                          }
+                        >
+                          {t.transfer.selectAll}
+                        </Button>
+                        {selectedForTransferIds.length > 0 && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs"
+                            onClick={() => setSelectedForTransferIds([])}
+                          >
+                            {t.transfer.clearSelection}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 gap-1.5 px-3 text-xs"
+                          disabled={selectedForTransferIds.length === 0 || isRecording || progress.isUploading}
+                          onClick={() => openTransferDialog(selectedForTransferIds)}
+                        >
+                          <ArrowRightLeft className="h-3.5 w-3.5" />
+                          <span>
+                            {t.transfer.transferSelected} ({selectedForTransferIds.length})
+                          </span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
                   {progress.isUploading && (
                     <div className="rounded-xl border border-card-border bg-muted p-3 text-sm">
                       <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -1341,19 +1746,30 @@ export function MediaCapturePanel({
                   )}
 
                   <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                    {sortedMedia.map((item) => (
+                    {sortedMedia.map((item) => {
+                      const isTransferable = item.type === "image" || item.type === "video";
+                      const isPicked = isTransferable && selectedTransferSet.has(item.id);
+                      return (
                       <div
                         key={item.id}
-                        className="group relative overflow-hidden rounded-2xl border border-card-border bg-card shadow-xs transition hover:shadow-md hover:border-primary/40"
+                        className={cn(
+                          "group relative overflow-hidden rounded-2xl border bg-card shadow-xs transition hover:shadow-md",
+                          isPicked
+                            ? "border-primary ring-2 ring-primary/35"
+                            : "border-card-border hover:border-primary/40",
+                        )}
                       >
                         <button
                           type="button"
                           className="relative block w-full text-left"
-                          onClick={() =>
-                            item.type === "report"
-                              ? setReportPreview(item)
-                              : setPreviewMedia(item)
-                          }
+                          onClick={() => {
+                            if (selectMode && isTransferable) {
+                              toggleSelectForTransfer(item.id);
+                              return;
+                            }
+                            if (item.type === "report") setReportPreview(item);
+                            else setPreviewMedia(item);
+                          }}
                         >
                           <div className="aspect-video overflow-hidden bg-muted relative">
                             {item.type === "image" ? (
@@ -1381,6 +1797,24 @@ export function MediaCapturePanel({
                                 <span className="text-xs font-medium uppercase tracking-wider">
                                   Report
                                 </span>
+                              </div>
+                            )}
+
+                            {/* Multi-select checkbox overlay */}
+                            {canTransferHere && isTransferable && (selectMode || isPicked) && (
+                              <div
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleSelectForTransfer(item.id);
+                                }}
+                                className={cn(
+                                  "absolute bottom-2 start-2 z-10 flex h-5 w-5 items-center justify-center rounded-md border text-white shadow-sm transition",
+                                  isPicked
+                                    ? "border-primary bg-primary"
+                                    : "border-white/90 bg-black/55 hover:bg-black/75",
+                                )}
+                              >
+                                {isPicked && <Check className="h-3.5 w-3.5 stroke-[3]" />}
                               </div>
                             )}
 
@@ -1458,6 +1892,18 @@ export function MediaCapturePanel({
                                   )}
                                 </Button>
                               )}
+                              {canTransferHere && isTransferable && (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => openTransferDialog([item.id])}
+                                  disabled={isRecording || progress.isUploading}
+                                  title={t.transfer.moveSingleTitle}
+                                  className="text-muted-foreground hover:text-primary"
+                                >
+                                  <ArrowRightLeft className="h-4 w-4" />
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -1483,7 +1929,8 @@ export function MediaCapturePanel({
                           ) : null}
                         </div>
                       </div>
-                    ))}
+                    );
+                    })}
                   </div>
                   <div ref={stackedMediaEndRef} className="h-2 w-full" />
                 </div>
@@ -1607,6 +2054,22 @@ export function MediaCapturePanel({
                     Save to Server
                   </Button>
                 )}
+                {canTransferHere &&
+                  (previewMedia.type === "image" || previewMedia.type === "video") && (
+                    <Button
+                      variant="outline"
+                      className="gap-1.5"
+                      disabled={isRecording || progress.isUploading}
+                      onClick={() => {
+                        const targetId = previewMedia.id;
+                        setPreviewMedia(null);
+                        openTransferDialog([targetId]);
+                      }}
+                    >
+                      <ArrowRightLeft className="h-4 w-4 text-primary" />
+                      {t.transfer.buttonLabel}
+                    </Button>
+                  )}
                 <Button variant="outline" onClick={() => setPreviewMedia(null)}>
                   {t.common.close}
                 </Button>
@@ -1790,6 +2253,45 @@ export function MediaCapturePanel({
         initialConfig={cropConfig}
         onSave={handleSaveCrop}
       />
+
+      {sourcePatient && sourceSession && (
+        <TransferMediaDialog
+          open={transferDialogOpen}
+          onOpenChange={setTransferDialogOpen}
+          sourcePatient={sourcePatient}
+          sourceSession={sourceSession}
+          media={capturedMedia}
+          reports={sessionReports}
+          initialSelectedMediaIds={transferPreselectedIds}
+          settleUploads={settleUploadsForTransfer}
+          onTransferred={async ({ result, targetPatient, targetSession }) => {
+            if (result.movedMediaIds.length > 0) {
+              removeTransferredMediaLocally(result.movedMediaIds);
+            }
+            if (result.movedReports.length > 0) {
+              await refreshMedia();
+            }
+            setSelectedForTransferIds([]);
+            setSelectMode(false);
+            if (previewMedia && result.movedMediaIds.includes(previewMedia.id)) {
+              setPreviewMedia(null);
+            }
+            setLastTransferBanner({
+              targetPatientName: targetPatient.fullName,
+              targetPatientCode: targetPatient.patientCode,
+              targetSessionId: targetSession.id,
+              movedImageCount: result.movedImageCount,
+              movedVideoCount: result.movedVideoCount,
+              movedReportCount: result.movedReports.length,
+              undoPayload: result.undoPayload,
+            });
+            await onSessionDataChanged?.();
+            toast.success(
+              `${t.transfer.transferSuccessTitle} → ${targetPatient.fullName} (${targetPatient.patientCode})`,
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

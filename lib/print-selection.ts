@@ -365,3 +365,56 @@ export function restorePrintSelection(
   // 6. Default to first N images from media gallery
   return media.slice(0, limit).map((item) => item.id);
 }
+
+/**
+ * Remove transferred/deleted media IDs from both in-memory and localStorage print
+ * selection caches so source session reports never retain stale image references.
+ */
+export function pruneMediaIdsFromPrintCache(contextIds: string[], removedMediaIds: string[]) {
+  if (contextIds.length === 0 || removedMediaIds.length === 0) return;
+  const removed = new Set(removedMediaIds);
+
+  for (const contextId of contextIds) {
+    const cached = memory.get(contextId);
+    const stored = (cached ?? readJson(visitKey(contextId))) as StoredPrintVisit | null;
+    if (stored && typeof stored === 'object') {
+      let changed = false;
+      const nextSelections: StoredPrintVisit['selections'] = { ...(stored.selections ?? {}) };
+      for (const mode of PRINT_MODES) {
+        const list = nextSelections[mode];
+        if (Array.isArray(list)) {
+          const filtered = list.filter((p) => !removed.has(p.id));
+          if (filtered.length !== list.length) {
+            nextSelections[mode] = filtered;
+            changed = true;
+          }
+        }
+      }
+      let nextAllPicks = stored.allPicks;
+      if (Array.isArray(stored.allPicks)) {
+        const filteredAll = stored.allPicks.filter((p) => !removed.has(p.id));
+        if (filteredAll.length !== stored.allPicks.length) {
+          nextAllPicks = filteredAll;
+          changed = true;
+        }
+      }
+      if (changed) {
+        savePrintVisit(contextId, {
+          ...stored,
+          selections: nextSelections,
+          allPicks: nextAllPicks,
+        });
+      }
+    }
+
+    for (const mode of PRINT_MODES) {
+      const legacy = readJson(modeKey(contextId, mode));
+      if (Array.isArray(legacy)) {
+        const filtered = legacy.filter((id) => typeof id === 'string' && !removed.has(id));
+        if (filtered.length !== legacy.length) {
+          writeJson(modeKey(contextId, mode), filtered);
+        }
+      }
+    }
+  }
+}

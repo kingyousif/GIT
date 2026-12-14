@@ -154,3 +154,28 @@ const KVStoreSchema = new Schema({
 }, { timestamps: false, versionKey: false });
 
 export const KVStore = mongoose.model('KVStore', KVStoreSchema);
+
+// ===== Media / Report transfer audit log =====
+const MediaTransferLogSchema = new Schema({
+  _id: { type: String, required: true },
+  sourceSessionId: { type: String, required: true, index: true },
+  targetSessionId: { type: String, required: true, index: true },
+  sourcePatientId: { type: String, required: true },
+  targetPatientId: { type: String, required: true },
+  mediaIds: { type: [String], default: [] },
+  reportIds: { type: [String], default: [] },
+  performedBy: { type: String },
+  performedByName: { type: String },
+  transferredAt: { type: String, default: () => new Date().toISOString(), index: true },
+}, { timestamps: false, versionKey: false });
+
+MediaTransferLogSchema.set('toJSON', {
+  virtuals: true,
+  transform: (_doc: any, ret: any) => {
+    ret.id = ret._id.toString();
+    delete ret._id;
+    return ret;
+  },
+});
+
+export const MediaTransferLog = mongoose.model('MediaTransferLog', MediaTransferLogSchema);

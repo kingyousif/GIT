@@ -629,4 +629,158 @@ export async function clearAllMediaAsync(): Promise<void> {
   await apiFetch('/api/media?clearAll=true', { method: 'DELETE' }).catch(() => {});
 }
 
+export interface SessionMediaCounts {
+  images: number;
+  videos: number;
+  reports: number;
+  total: number;
+}
+
+/**
+ * Lightweight aggregate query returning media counts per session from the server.
+ * Used by the Transfer dialog to highlight empty target sessions and display existing counts.
+ */
+export async function fetchServerMediaCounts(): Promise<Record<string, SessionMediaCounts>> {
+  try {
+    const res = await apiFetch('/api/media?counts=true');
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data === 'object') return data as Record<string, SessionMediaCounts>;
+    }
+  } catch (err) {
+    console.warn('Failed to fetch server media counts:', err);
+  }
+  return {};
+}
+
+/**
+ * Read a locally cached media file's binary blob directly from the user's local folder.
+ */
+export async function readLocalMediaBlobAsync(
+  mediaId: string,
+  sessionId: string,
+  context?: MediaContext,
+): Promise<File | null> {
+  if (!hasLocalFolder()) return null;
+  try {
+    const folder = await findFolderForMedia(mediaId, sessionId, context);
+    if (!folder) return null;
+    const metaFile = await readFromLocalFolder(`${folder}/${mediaId}.meta.json`);
+    if (!metaFile) return null;
+    const meta = JSON.parse(await metaFile.text()) as MediaFile;
+    if (typeof meta.dataUrl === 'string' && meta.dataUrl.startsWith('__local__/')) {
+      const localRel = meta.dataUrl.replace('__local__/', '');
+      return await readFromLocalFolder(`${folder}/${localRel}`);
+    }
+  } catch (err) {
+    console.warn(`Failed to read local blob for ${mediaId}:`, err);
+  }
+  return null;
+}
+
+/**
+ * Delete only the local folder copy of a media item without touching the server.
+ */
+export async function deleteLocalMediaItemOnlyAsync(
+  mediaId: string,
+  sessionId: string,
+  context?: MediaContext,
+): Promise<void> {
+  if (!hasLocalFolder()) return;
+  try {
+    const folder = (await findFolderForMedia(mediaId, sessionId, context)) ?? buildSessionFolder(sessionId, context);
+    await deleteLocalMediaFiles(folder, mediaId);
+  } catch (err) {
+    console.warn(`Failed to delete local media item ${mediaId}:`, err);
+  }
+}
+
+/**
+ * Safely move a media item's local folder files (binary + `.meta.json`) from sourceSessionId
+ * to targetSessionId. Only deletes source files AFTER target files are verified written.
+ */
+export async function moveLocalMediaItemAsync(params: {
+  item: MediaFile;
+  sourceSessionId: string;
+  targetSessionId: string;
+  sourceContext?: MediaContext;
+  targetContext?: MediaContext;
+  nextFilename?: string;
+  nextLabel?: string;
+  isSynced?: boolean;
+}): Promise<boolean> {
+  if (!hasLocalFolder()) return false;
+  const {
+    item,
+    sourceSessionId,
+    targetSessionId,
+    sourceContext,
+    targetContext,
+    nextFilename,
+    nextLabel,
+    isSynced,
+  } = params;
+
+  try {
+    const sourceFolder = await findFolderForMedia(item.id, sourceSessionId, sourceContext);
+    if (!sourceFolder) return false;
+
+    const metaFile = await readFromLocalFolder(`${sourceFolder}/${item.id}.meta.json`);
+    if (!metaFile) return false;
+    const meta = JSON.parse(await metaFile.text()) as MediaFile & { _folder?: string };
+
+    let binaryFile: File | null = null;
+    let sourceExt: string | null = null;
+    if (typeof meta.dataUrl === 'string' && meta.dataUrl.startsWith('__local__/')) {
+      const localRel = meta.dataUrl.replace('__local__/', '');
+      binaryFile = await readFromLocalFolder(`${sourceFolder}/${localRel}`);
+      const extMatch = localRel.match(/\.([a-zA-Z0-9]+)$/);
+      if (extMatch) sourceExt = extMatch[1].toLowerCase();
+    }
+
+    const targetFolder = buildSessionFolder(targetSessionId, targetContext);
+    const sub = getSubfolder(item.type);
+    const updatedFilename = nextFilename ?? meta.filename ?? item.filename;
+    const ext = sourceExt || getFileExtension({ type: item.type, filename: updatedFilename }, binaryFile?.type);
+
+    const updatedMeta: Record<string, unknown> = {
+      ...meta,
+      sessionId: targetSessionId,
+      filename: updatedFilename,
+      isSynced: isSynced ?? meta.isSynced ?? item.isSynced ?? false,
+      _folder: targetFolder,
+    };
+    if (nextLabel !== undefined) {
+      updatedMeta.label = nextLabel;
+    } else if ('label' in item && item.label === undefined) {
+      delete updatedMeta.label;
+    }
+
+    if (binaryFile) {
+      const targetBinPath = `${targetFolder}/${sub}/${item.id}.${ext}`;
+      const wroteBin = await writeToLocalFolder(targetBinPath, binaryFile);
+      if (!wroteBin) return false;
+      updatedMeta.dataUrl = `__local__/${sub}/${item.id}.${ext}`;
+      updatedMeta.size = binaryFile.size || meta.size || item.size;
+    } else if (updatedMeta.isSynced) {
+      updatedMeta.dataUrl = `/api/media/blob?sessionId=${encodeURIComponent(targetSessionId)}&mediaId=${encodeURIComponent(item.id)}`;
+    } else {
+      return false;
+    }
+
+    const metaBlob = new Blob([JSON.stringify(updatedMeta)], { type: 'application/json' });
+    const wroteMeta = await writeToLocalFolder(`${targetFolder}/${item.id}.meta.json`, metaBlob);
+    if (!wroteMeta) return false;
+
+    if (sourceFolder !== targetFolder) {
+      await deleteLocalMediaFiles(sourceFolder, item.id);
+    }
+
+    return true;
+  } catch (err) {
+    console.warn(`Failed to move local media item ${item.id}:`, err);
+    return false;
+  }
+}
+
 export async function migrateLocalStorageMedia(): Promise<void> {}
